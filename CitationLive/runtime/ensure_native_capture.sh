@@ -5,7 +5,7 @@ exec 200>&-
 # The supervisor loop and its monitor can call this script at the same time.
 # Serialize them so two capture processes never compete for the microphone.
 exec 201>"/tmp/citation-native-capture.lock"
-flock -n 201 2>/dev/null || exit 0
+flock -w 8 201 || exit 1
 app=/data/opt/citation-gemini
 wanted="--alsa-input-device=mics_gva"
 delay="--voice-call-aec-delay-params=96:48"
@@ -14,8 +14,19 @@ capture_log=/tmp/citation-native-capture.log
 # A live process is not enough: after a failed bind it keeps reading ALSA but
 # no longer serves the abstract observer socket. Gemini then starts with a
 # silent microphone. Treat a missing socket as an unhealthy capture service.
+listener_inode() {
+    awk '$4 == "00010000" && $5 == "0001" && $6 == "01" && $8 == "@/tmp/capture-service" {
+             print $7
+             exit
+         }' /proc/net/unix
+}
 service_socket_present() {
-    grep -q '@/tmp/capture-service' /proc/net/unix 2>/dev/null
+    [ -n "$(listener_inode)" ]
+}
+owns_capture_listener() {
+    inode=$(listener_inode)
+    [ -n "$inode" ] &&
+        ls -l "/proc/$1/fd" 2>/dev/null | grep -Fq " -> socket:[$inode]"
 }
 # Preserve the firmware's gain profile. Capture observers may precede its
 # post-amplifier, so exchanging pre/post gain does not preserve capture level.
@@ -32,7 +43,8 @@ for capture_pid in $(pidof iot_audio_capture iot_audio_capture48k 2>/dev/null); 
        tr '\000' '\n' </proc/$capture_pid/cmdline 2>/dev/null | grep -Fxq -- "$wanted" &&
        tr '\000' '\n' </proc/$capture_pid/cmdline 2>/dev/null | grep -Fxq -- "$delay" &&
        tr '\000' '\n' </proc/$capture_pid/cmdline 2>/dev/null | grep -Fxq -- "$gain" &&
-       tr '\000' '\n' </proc/$capture_pid/environ 2>/dev/null | grep -Fxq "ALSA_CONFIG=/etc/asound-product.conf"; then
+       tr '\000' '\n' </proc/$capture_pid/environ 2>/dev/null | grep -Fxq "ALSA_CONFIG=/etc/asound-product.conf" &&
+       owns_capture_listener "$capture_pid"; then
         if [ -z "$healthy" ]; then
             healthy="$capture_pid"
         else
@@ -43,12 +55,6 @@ for capture_pid in $(pidof iot_audio_capture iot_audio_capture48k 2>/dev/null); 
         stale="$stale $capture_pid"
     fi
 done
-if [ -n "$healthy" ] && ! service_socket_present; then
-    # The process survived but its observer listener did not. Restart it so a
-    # new Gemini session does not open a silent microphone.
-    stale="$stale $healthy"
-    healthy=""
-fi
 if [ -n "$healthy" ]; then
     for capture_pid in $stale; do
         kill -TERM "$capture_pid" 2>/dev/null || true
@@ -73,26 +79,28 @@ if service_socket_present; then
     done
     sleep 0.5
 fi
+if service_socket_present; then
+    echo "Old native capture listener is still active" >&2
+    exit 1
+fi
 "$app/bin/citationvoice" clean-ipc 2>/dev/null || true
 umask 027
 : >"$capture_log"
 chown chrome:system "$capture_log" 2>/dev/null || chown 1000:100 "$capture_log" 2>/dev/null || true
 chmod 640 "$capture_log" 2>/dev/null || true
-su -s /bin/sh chrome -c "umask 027; ALSA_CONFIG=/etc/asound-product.conf nohup '$capture_binary' '$delay' '$gain' '$wanted' >>'$capture_log' 2>&1 </dev/null &"
-# The process can read ALSA before its observer socket is ready. Wait for the
-# listener itself, not just for a PID, before letting the daemon start.
+su -s /bin/sh chrome -c "umask 027; ALSA_CONFIG=/etc/asound-product.conf nohup '$capture_binary' '$delay' '$gain' '$wanted' >>'$capture_log' 2>&1 </dev/null &" 201>&-
+# The stock process can start in parallel at boot. Only accept a listener
+# owned by the CitationLive capture process.
 for _ in 1 2 3 4 5 6; do
-    service_socket_present && break
+    for pid in $(pidof iot_audio_capture48k 2>/dev/null); do
+        if [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = "$capture_binary" ] &&
+           grep -qE '^Uid:[[:space:]]*1000([[:space:]]|$)' "/proc/$pid/status" 2>/dev/null &&
+           owns_capture_listener "$pid"; then
+            echo "$pid" >"$app/state/native-capture-service.pid"
+            exit $?
+        fi
+    done
     sleep 0.5
 done
-service_socket_present || { echo "Native capture service did not open its observer socket" >&2; exit 1; }
-capture_pid=""
-for pid in $(pidof iot_audio_capture48k 2>/dev/null); do
-    if grep -qE '^Uid:[[:space:]]*1000([[:space:]]|$)' /proc/$pid/status 2>/dev/null; then
-        capture_pid="$pid"
-        break
-    fi
-done
-[ -n "$capture_pid" ] || { echo "Native capture service failed to start" >&2; exit 1; }
-echo "$capture_pid" >"$app/state/native-capture-service.pid"
-kill -0 "$capture_pid" 2>/dev/null || { echo "Native capture service failed to start" >&2; exit 1; }
+echo "Native capture service did not open its observer socket" >&2
+exit 1

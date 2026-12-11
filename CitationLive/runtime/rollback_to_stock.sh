@@ -88,11 +88,15 @@ flock -n 9 || fail 'rollback-busy'
 check_installation
 mkdir -p "$pending"
 if [ "$sandbox" = 0 ]; then
+    set --
     for unit in $units; do
         if systemctl is-active --quiet "$unit"; then
-            systemctl stop "$unit" || fail 'stop-failed'
+            set -- "$@" "$unit"
         fi
     done
+    if [ "$#" -gt 0 ]; then
+        systemctl stop "$@" || fail 'stop-failed'
+    fi
 fi
 check_installation
 archive_path() {

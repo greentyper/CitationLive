@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 import webbrowser
@@ -30,6 +31,7 @@ SCRIPTS_DIR = ROOT / 'scripts'
 CONFIG_DIR = ROOT / 'config'
 LOG_DIR = ROOT / 'logs'
 LOG_DIR.mkdir(exist_ok=True)
+BACKUP_DIR = Path(os.environ.get('LOCALAPPDATA') or Path.home() / '.local' / 'state') / 'CitationLive' / 'backups'
 
 # --- i18n (RU/EN) --------------------------------------------------------
 LANG = (os.environ.get("CITATION_LANG") or "ru").strip().lower()
@@ -423,7 +425,7 @@ def detect_mode(target_ip=None):
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                            timeout=3)
             p = subprocess.run([str(ADB), '-s', f'{target_ip}:5555', 'shell', 'id'],
-                               capture_output=True, text=True, timeout=3,
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3,
                                errors='replace')
             if p.returncode == 0 and 'uid=0(root)' in p.stdout:
                 return 'ADB_NETWORK', f'{target_ip}:5555'
@@ -447,11 +449,11 @@ def detect_mode(target_ip=None):
 def verify_target_compatibility(adb_serial, force=False):
     """Verify if the connected device is a known Citation ONE or arbitrary device."""
     p_arch = subprocess.run([str(ADB), '-s', adb_serial, 'shell', 'uname -m'],
-                            capture_output=True, text=True, timeout=5, errors='replace')
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, errors='replace')
     arch = p_arch.stdout.strip()
 
     p_cap = subprocess.run([str(ADB), '-s', adb_serial, 'shell', 'test -f /chrome/bin/iot_audio_capture && echo YES || echo NO'],
-                           capture_output=True, text=True, timeout=5, errors='replace')
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, errors='replace')
     is_citation = (p_cap.stdout.strip() == 'YES')
 
     if arch != 'armv7l':
@@ -541,6 +543,7 @@ def configure_dns(target_host):
 
 def deploy_run(*args, **kwargs):
     kwargs.setdefault('timeout', 120)
+    kwargs.setdefault('stdin', subprocess.DEVNULL)
     kwargs['check'] = True
     command = list(args[0])
     if 'shell' not in command:
@@ -562,9 +565,28 @@ def deploy_run(*args, **kwargs):
     except ValueError:
         remote_code = -1
     if remote_code != 0:
-        raise subprocess.CalledProcessError(remote_code, command, output=body, stderr=result.stderr)
+        raise subprocess.CalledProcessError(remote_code, command, output=body if found else output,
+                                            stderr=result.stderr)
     result.stdout = body.rstrip()
     return result
+
+
+def deployment_error(exc):
+    details = []
+    for output in (getattr(exc, 'output', None), getattr(exc, 'stderr', None)):
+        if isinstance(output, bytes):
+            output = output.decode('utf-8', errors='replace')
+        if output and output.strip():
+            details.append(output.strip())
+    return '\n'.join(details) or str(exc)
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with path.open('rb') as file:
+        for chunk in iter(lambda: file.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def create_install_backup(adb_serial):
@@ -574,30 +596,74 @@ def create_install_backup(adb_serial):
         log("Не найден скрипт резервного копирования.", 'ERR')
         return False
 
-    backup_id = (
-        datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
-        + f'-{os.getpid()}'
-    )
-    remote_script = f'/data/.citationlive-backup-{backup_id}.sh'
+    backup_id = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex
+    stage = f'/tmp/citationlive-backup-{backup_id}'
+    archive = f'{stage}/install.tar.gz'
+    remote_script = f'{stage}/backup.sh'
+    adb = [str(ADB), '-s', adb_serial]
+
+    def shell(command):
+        return deploy_run(adb + ['shell', command], text=True, errors='replace', timeout=300).stdout
+
     try:
-        deploy_run([str(ADB), '-s', adb_serial, 'push', str(script), remote_script],
-                   capture_output=True)
-        command = (
-            f'chmod 700 {remote_script} && '
-            f'/bin/sh {remote_script} {backup_id}; rc=$?; '
-            f'rm -f {remote_script}; exit $rc'
-        )
-        result = deploy_run([str(ADB), '-s', adb_serial, 'shell', command],
-                            capture_output=True, text=True, errors='replace')
-        backup_path = result.stdout.strip().splitlines()[-1]
+        BACKUP_DIR.mkdir(parents=True, mode=0o700, exist_ok=True)
+        backup_path = BACKUP_DIR / f'{backup_id}.tar.gz'
+        shell(f'umask 077; mkdir {stage}')
+        deploy_run(adb + ['push', str(script), remote_script], capture_output=True)
+        result = shell(f'/bin/sh {remote_script} {stage}').strip()
+        match = re.fullmatch(r'([a-f0-9]{64})[ \t]+' + re.escape(archive), result)
+        if match is None:
+            raise OSError('Missing archive checksum from speaker')
+        with tempfile.TemporaryDirectory(dir=BACKUP_DIR) as temporary:
+            downloaded = Path(temporary) / 'install.tar.gz'
+            deploy_run(adb + ['pull', archive, str(downloaded)], capture_output=True, timeout=300)
+            if file_sha256(downloaded) != match[1]:
+                raise OSError('Backup checksum mismatch')
+            downloaded.replace(backup_path)
         log(f"Резервная копия создана: {backup_path}", 'OK')
         return True
-    except (subprocess.SubprocessError, OSError, IndexError):
+    except (subprocess.SubprocessError, OSError) as exc:
         log("Не удалось создать резервную копию. Установка отменена.", 'ERR')
+        log(deployment_error(exc), 'ERR')
         return False
+    finally:
+        try:
+            deploy_run(adb + ['shell', f'rm -f {archive} {remote_script}; rmdir {stage}'],
+                       timeout=10)
+        except (subprocess.SubprocessError, OSError):
+            pass
+
+
+def install_executable_if_changed(adb_serial, source, target):
+    adb = [str(ADB), '-s', adb_serial]
+    digest = file_sha256(source)
+    present = deploy_run(adb + ['shell',
+                                f'if [ -x {target} ]; then sha256sum {target}; fi'],
+                         text=True, errors='replace').stdout
+    if present == f'{digest}  {target}':
+        return
+    try:
+        deploy_run(adb + ['push', str(source), target + '.new'], capture_output=True)
+        deploy_run(adb + ['shell', f'chmod 755 {target}.new && mv -f {target}.new {target}'])
+    except (subprocess.SubprocessError, OSError):
+        try:
+            deploy_run(adb + ['shell', f'rm -f {target}.new'], timeout=10)
+        except (subprocess.SubprocessError, OSError):
+            pass
+        raise
 
 
 AUTO_UPDATE_SCRIPT = '/data/opt/citation-gemini/bin/auto_update.sh'
+BOOT_ID_COMMAND = 'cat /proc/sys/kernel/random/boot_id'
+
+
+def request_reboot(adb):
+    try:
+        deploy_run(adb + ['reboot'], capture_output=True, timeout=10)
+    except subprocess.TimeoutExpired:
+        # Stock adbd sometimes disconnects without acknowledging the reboot.
+        # The caller verifies the new boot ID before accepting readiness.
+        pass
 
 
 def rollback_to_stock(adb_serial, *, dry_run=False, confirmed=False):
@@ -611,16 +677,15 @@ def rollback_to_stock(adb_serial, *, dry_run=False, confirmed=False):
     remote = f'/tmp/citation-stock-{uuid.uuid4().hex}.sh'
     adb = [str(ADB), '-s', adb_serial]
 
-    def shell(command):
-        return deploy_run(adb + ['shell', command], text=True, errors='replace', timeout=10).stdout.strip()
+    def shell(command, timeout=10):
+        return deploy_run(adb + ['shell', command], text=True, errors='replace', timeout=timeout).stdout.strip()
 
     def stage():
         deploy_run(adb + ['push', str(script), remote], capture_output=True, timeout=10)
 
     def run(action):
-        return shell(f'/bin/sh {remote} {action} {digest}')
+        return shell(f'/bin/sh {remote} {action} {digest}', timeout=120 if action == 'apply' else 10)
 
-    boot_id_command = 'cat /proc/sys/kernel/random/boot_id'
     try:
         stage()
         state = run('probe')
@@ -640,7 +705,7 @@ def rollback_to_stock(adb_serial, *, dry_run=False, confirmed=False):
             if answer not in ('y', 'yes', 'д', 'да'):
                 return False
 
-        old_boot_id = shell(boot_id_command)
+        old_boot_id = shell(BOOT_ID_COMMAND)
         if not re.fullmatch(r'[0-9a-f-]{36}', old_boot_id):
             return False
         archive = run('apply')
@@ -650,13 +715,13 @@ def rollback_to_stock(adb_serial, *, dry_run=False, confirmed=False):
         elif archive != 'pending-reboot':
             return False
 
-        deploy_run(adb + ['reboot'], capture_output=True, timeout=10)
+        request_reboot(adb)
 
         def stock_ready():
             try:
                 if adb_serial.endswith(':5555'):
                     subprocess.run([str(ADB), 'connect', adb_serial], capture_output=True, timeout=3)
-                boot_id = shell(boot_id_command)
+                boot_id = shell(BOOT_ID_COMMAND)
                 if boot_id == old_boot_id or not re.fullmatch(r'[0-9a-f-]{36}', boot_id):
                     return False
                 stage()
@@ -671,9 +736,7 @@ def rollback_to_stock(adb_serial, *, dry_run=False, confirmed=False):
                'The speaker could not be verified after reboot. Check the connection and rerun rollback.'), 'WARN')
         return False
     except (subprocess.SubprocessError, OSError) as exc:
-        output = getattr(exc, 'output', None)
-        reason = output.strip() if isinstance(output, str) else ''
-        log(ui('Откат не подтверждён. ', 'Rollback was not verified. ') + reason, 'ERR')
+        log(ui('Откат не подтверждён. ', 'Rollback was not verified. ') + deployment_error(exc), 'ERR')
         return False
     finally:
         try:
@@ -744,7 +807,7 @@ def step4_install_gemini_assistant(adb_serial, api_key=None, model="models/gemin
             api_key = cfg_key_file.read_text(encoding='utf-8').strip()
         if not api_key:
             p_k = subprocess.run([str(ADB), '-s', adb_serial, 'shell', 'test -f /data/opt/citation-gemini/gemini.key && cat /data/opt/citation-gemini/gemini.key || true'],
-                                 capture_output=True, text=True, errors='replace')
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace')
             k_existing = p_k.stdout.strip()
             if k_existing and len(k_existing) > 20:
                 log("Найден существующий API-ключ Gemini на колонке.", 'OK')
@@ -765,14 +828,14 @@ def step4_install_gemini_assistant(adb_serial, api_key=None, model="models/gemin
         city_input = input("Введите ваш город: ").strip()
     log(f"Установлен домашний город: {city_input}", 'OK')
 
+    log("Создание резервной копии существующей установки...", 'INFO')
+    if not create_install_backup(adb_serial):
+        return False
+
     deploy_run([str(ADB), '-s', adb_serial, 'shell',
                 'systemctl stop citationlive-autoupdate.timer citationlive-autoupdate.service >/dev/null 2>&1 || true; '
                 '! systemctl is-active --quiet citationlive-autoupdate.service'],
                capture_output=True)
-
-    log("Создание резервной копии существующей установки...", 'INFO')
-    if not create_install_backup(adb_serial):
-        return False
 
     log("Создание структуры каталогов /data/opt/citation-gemini...", 'INFO')
     deploy_run([str(ADB), '-s', adb_serial, 'shell',
@@ -787,12 +850,10 @@ def step4_install_gemini_assistant(adb_serial, api_key=None, model="models/gemin
     # real binary behind it.
     wrapper_probe = subprocess.run(
         [str(ADB), '-s', adb_serial, 'shell', 'head -c 2 /data/opt/citation-gemini/bin/citationvoice 2>/dev/null'],
-        capture_output=True, text=True, errors='replace', timeout=15)
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace', timeout=15)
     target_name = 'citationvoice.real' if wrapper_probe.stdout.startswith('#!') else 'citationvoice'
     target = f'/data/opt/citation-gemini/bin/{target_name}'
-    deploy_run([str(ADB), '-s', adb_serial, 'push', str(bin_voice), target + '.new'], capture_output=True)
-    deploy_run([str(ADB), '-s', adb_serial, 'shell', f'chmod 755 {target}.new && mv -f {target}.new {target}'], capture_output=True)
-    deploy_run([str(ADB), '-s', adb_serial, 'shell', f'chmod 755 {target}'], capture_output=True)
+    install_executable_if_changed(adb_serial, bin_voice, target)
     if target_name == 'citationvoice.real':
         deploy_run([str(ADB), '-s', adb_serial, 'shell', 'chmod 755 /data/opt/citation-gemini/bin/citationvoice'], capture_output=True)
 
@@ -858,7 +919,6 @@ def step4_install_gemini_assistant(adb_serial, api_key=None, model="models/gemin
     cfg_data['model'] = model
     cfg_data['key_file'] = '/data/opt/citation-gemini/gemini.key'
 
-    import tempfile
     with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', delete=False) as tf:
         json.dump(cfg_data, tf, indent=2)
         cfg_temp = tf.name
@@ -896,7 +956,13 @@ def step4_install_gemini_assistant(adb_serial, api_key=None, model="models/gemin
     log("Файлы ассистента успешно установлены в /data/opt/citation-gemini!", 'OK')
 
     log("Перезагрузка колонки для активации службы...", 'INFO')
-    deploy_run([str(ADB), '-s', adb_serial, 'reboot'], capture_output=True)
+    adb = [str(ADB), '-s', adb_serial]
+    old_boot_id = deploy_run(adb + ['shell', BOOT_ID_COMMAND], text=True, timeout=5).stdout
+    if not re.fullmatch(r'[0-9a-f-]{36}', old_boot_id):
+        log(ui('Не удалось определить ID текущей загрузки колонки.',
+               'Could not read the current speaker boot ID.'), 'ERR')
+        return False
+    request_reboot(adb)
 
     target_host = adb_serial.split(':')[0] if ':' in adb_serial else adb_serial
 
@@ -904,13 +970,15 @@ def step4_install_gemini_assistant(adb_serial, api_key=None, model="models/gemin
         try:
             subprocess.run([str(ADB), 'connect', f'{target_host}:5555'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
             p = subprocess.run(
-                [str(ADB), '-s', adb_serial, 'shell',
-                 "curl -fsS --max-time 2 http://127.0.0.1:8766/status && "
+                adb + ['shell',
+                 BOOT_ID_COMMAND + " && curl -fsS --max-time 2 http://127.0.0.1:8766/status && "
                  "grep -Eq '[[:space:]]@/tmp/mixer-service$' /proc/net/unix && echo MIXER_OK"],
-                capture_output=True, text=True, timeout=5, errors='replace',
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, errors='replace',
             )
-            raw, marker = p.stdout.strip().rsplit('\n', 1)
-            if p.returncode or marker != 'MIXER_OK':
+            boot_id, status_and_marker = p.stdout.strip().split('\n', 1)
+            raw, marker = status_and_marker.rsplit('\n', 1)
+            if (p.returncode or marker != 'MIXER_OK'
+                    or boot_id == old_boot_id or not re.fullmatch(r'[0-9a-f-]{36}', boot_id)):
                 return False
             status = json.loads(raw)
         except (subprocess.SubprocessError, OSError, ValueError):
@@ -927,18 +995,24 @@ def step4_install_gemini_assistant(adb_serial, api_key=None, model="models/gemin
         log("Служба citationvoice активна! Микрофонный поток и аудиосистема в норме.", 'OK')
         configure_dns(target_host)
         log("Проверка готовности облачного шлюза Gemini Live...", 'INFO')
-        t_res = subprocess.run([str(ADB), '-s', adb_serial, 'shell',
-                                '/data/opt/citation-gemini/bin/citationvoice check'],
-                               capture_output=True, text=True, timeout=15, errors='replace')
+        region_denied = False
         try:
-            live_ready = json.loads(t_res.stdout).get('live_setup') is True
-        except (ValueError, AttributeError):
+            t_res = deploy_run([str(ADB), '-s', adb_serial, 'shell',
+                                '/data/opt/citation-gemini/bin/citationvoice check'],
+                               text=True, timeout=30, errors='replace')
+            status = json.loads(t_res.stdout)
+            live_ready = isinstance(status, dict) and status.get('live_setup') is True
+        except (subprocess.SubprocessError, OSError, ValueError) as exc:
             live_ready = False
-        if t_res.returncode == 0 and live_ready:
+            region_denied = 'user location is not supported' in deployment_error(exc).lower()
+        if live_ready:
             log("Соединение с Gemini Live установлено и проверено!", 'OK')
         else:
-            log(ui('Файлы установлены, но Gemini Live не подтвердил готовность. Проверьте ключ и DNS/прокси.',
-                   'Files are installed, but Gemini Live readiness was not confirmed. Check the key and DNS/proxy.'), 'ERR')
+            message = ui('Микрофон готов. Gemini Live отклонил подключение из-за региона.',
+                         'The microphone is ready. Gemini Live rejected the connection due to location.') if region_denied else ui(
+                'Микрофон готов. Gemini Live не подтвердил готовность. Проверьте ключ и DNS/прокси.',
+                'The microphone is ready. Gemini Live readiness was not confirmed. Check the key and DNS/proxy.')
+            log(message, 'ERR')
             return False
     else:
         log(ui("Служба не подтвердила готовность. Проверьте service.log.",

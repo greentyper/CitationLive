@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 import shlex
@@ -28,6 +29,8 @@ class InstallerReadinessTests(unittest.TestCase):
                 if isinstance(reply, Exception):
                     raise reply
                 return reply
+            if command[-1] == installer.BOOT_ID_COMMAND:
+                return completed("a" * 36)
             if command[-1].endswith("citationvoice check"):
                 return completed('{"live_setup":true}')
             return completed()
@@ -51,20 +54,22 @@ class InstallerReadinessTests(unittest.TestCase):
             installer.step4_install_gemini_assistant("192.0.2.1:5555", api_key="test")
         self.assertEqual(probes, expected)
 
-    def test_install_rejects_unhealthy_capture_and_invalid_status(self):
+    def test_install_rejects_old_boot_unhealthy_capture_and_invalid_status(self):
+        new_boot = "b" * 36 + "\n"
         self.install_until_probe(
             [
-                completed('{"native":true,"capture_health":{"running":false},"other":{"running":true}}\nMIXER_OK'),
-                completed('garbage capture_health "running":true\nMIXER_OK'),
-                completed('{"native":true,"capture_health":{"running":true}}\nMIXER_OK_EXTRA'),
-                completed('{"native":true,"capture_health":{"running":true}}\nMIXER_OK', code=1),
+                completed("a" * 36 + '\n{"native":true,"capture_health":{"running":true}}\nMIXER_OK'),
+                completed(new_boot + '{"native":true,"capture_health":{"running":false},"other":{"running":true}}\nMIXER_OK'),
+                completed(new_boot + 'garbage capture_health "running":true\nMIXER_OK'),
+                completed(new_boot + '{"native":true,"capture_health":{"running":true}}\nMIXER_OK_EXTRA'),
+                completed(new_boot + '{"native":true,"capture_health":{"running":true}}\nMIXER_OK', code=1),
             ],
-            [False, False, False, False],
+            [False, False, False, False, False],
         )
 
     def test_optional_spotify_receiver_does_not_block_gemini_readiness(self):
         self.install_until_probe(
-            [completed('{"native": true, "capture_health": {"running": true}}\nMIXER_OK')], [True]
+            [completed("b" * 36 + '\n{"native": true, "capture_health": {"running": true}}\nMIXER_OK')], [True]
         )
 
     def test_spotify_pairing_survives_timeout_and_nonobject_json(self):
@@ -116,6 +121,8 @@ class StockRollbackTests(unittest.TestCase):
 
         def run(command, **kwargs):
             last = command[-1]
+            if last == "reboot":
+                raise subprocess.TimeoutExpired(command, 10)
             if last.endswith("boot_id"):
                 return completed(next(starts))
             for operation, reply in (("probe", "installed"), ("apply", "pending-reboot"), ("verify", "stock")):
@@ -133,6 +140,34 @@ class StockRollbackTests(unittest.TestCase):
             patch.object(installer, "log"),
         ):
             self.assertTrue(installer.rollback_to_stock("speaker", confirmed=True))
+
+
+class InstallBackupTests(unittest.TestCase):
+    def test_only_verified_backup_is_published(self):
+        archive = b"speaker backup"
+        for valid in (True, False):
+            with self.subTest(valid=valid), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                remote = []
+
+                def deploy(command, **kwargs):
+                    if "push" in command:
+                        remote.append(command[-1].rsplit("/", 1)[0])
+                    elif "pull" in command:
+                        Path(command[-1]).write_bytes(archive if valid else b"incomplete")
+                    elif "backup.sh " in command[-1]:
+                        digest = hashlib.sha256(archive).hexdigest()
+                        return completed(f"{digest}  {remote[-1]}/install.tar.gz")
+                    return completed()
+
+                with (
+                    patch.object(installer, "BACKUP_DIR", root),
+                    patch.object(installer, "deploy_run", side_effect=deploy) as adb,
+                    patch.object(installer, "log"),
+                ):
+                    self.assertEqual(installer.create_install_backup("speaker"), valid)
+                self.assertIn(f"rm -f {remote[0]}/install.tar.gz", adb.call_args.args[0][-1])
+                self.assertEqual([path.read_bytes() for path in root.iterdir()], [archive] if valid else [])
 
 
 class AutoUpdateReadinessTests(unittest.TestCase):

@@ -30,7 +30,7 @@ Users in Russia may need to use a VPN once to open Google AI Studio and create t
 3. Enter your Gemini API key and choose a city for weather and local time. Keep the window open while the speaker reboots and the installer checks the Gemini Live connection.
 4. After the connection check passes, say “Hey Google” and ask a question. If the installer reports that the files were installed but Gemini Live is unavailable, check your key and use option **[8]** to review DNS or proxy settings.
 
-Before copying files, the installer automatically backs up every affected path: `/data/opt/citation-gemini`, `/data/alsa_looper.sh`, `/data/home/chrome`, `/chrome/lib/libassistant.so`, `/chrome/process.json`, and the existing runtime log. Backups are stored under `/data/opt/citation-gemini-backups/`; installation does not start if the backup fails.
+Before copying files, the installer archives the affected paths and verifies the archive checksum. On Windows, the archive is stored on the computer in `%LOCALAPPDATA%\CitationLive\backups`. It contains settings and the Gemini key. Keep it in a private folder. If the backup fails, the installer reports the cause and stops.
 
 ## Optional settings
 
