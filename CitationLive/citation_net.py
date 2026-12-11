@@ -73,6 +73,10 @@ PRESETS = {
         "servers": ["194.87.196.13", "45.151.102.219"],
         "doh": "https://dns.dns-ai.ru/dns-query",
     },
+    "webshift": {
+        "label": "WebShift DNS",
+        "servers": ["31.31.207.68"],
+    },
 }
 
 # --- i18n (RU/EN) --------------------------------------------------------
