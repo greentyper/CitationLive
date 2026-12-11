@@ -42,6 +42,8 @@ var cueWakeDJ []byte
 //go:embed cues/end_session.raw
 var cueEndSession []byte
 
+var shortHotwordCue = publicCueTone(2000)
+
 var (
 	cuesList      = [][]byte{cueAga, cueDa, cueHm, cueM, cueSlushayu}
 	cuesMu        sync.Mutex
@@ -117,10 +119,12 @@ func playRandomCue() {
 	_ = out.finish()
 }
 
-func playWakeSFX(isDJ bool) {
+func playWakeSFX(isDJ, short bool) {
 	pcm := cueWakeGemini
 	if isDJ {
 		pcm = cueWakeDJ
+	} else if short {
+		pcm = shortHotwordCue
 	}
 	if len(pcm) == 0 {
 		return
@@ -148,6 +152,19 @@ func playWakeSFX(isDJ bool) {
 	} else {
 		_ = out.finish()
 	}
+}
+
+func wakeCueBlocksCapture(keepOverlapping, playing bool, timestamp, nowUs, cueStart, cueEnd int64) bool {
+	if keepOverlapping {
+		return false
+	}
+	if timestamp == 0 {
+		timestamp = nowUs
+	}
+	if cueStart == 0 || cueEnd <= cueStart {
+		return playing
+	}
+	return timestamp >= cueStart && (timestamp <= cueEnd || playing)
 }
 
 func playEndSessionSFX() {

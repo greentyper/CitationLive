@@ -21,19 +21,19 @@ func earlyHotwordInstalled() bool {
 	return err == nil && os.SameFile(patched, live)
 }
 
-func earlyHotwordEvent(line string, since, now time.Time) bool {
+func earlyHotwordEvent(line string, since, now time.Time) (time.Time, bool) {
 	if !strings.Contains(line, ":INFO:hotword_detector.cc(503)] Hotword detected with mic status:") {
-		return false
+		return time.Time{}, false
 	}
 	stamp, _, _ := strings.Cut(strings.TrimSpace(line), " ")
 	seconds, fraction, ok := strings.Cut(stamp, ".")
 	if !ok || len(fraction) != 3 {
-		return false
+		return time.Time{}, false
 	}
 	sec, secErr := strconv.ParseInt(seconds, 10, 64)
 	ms, msErr := strconv.ParseInt(fraction, 10, 64)
 	at := time.Unix(sec, ms*int64(time.Millisecond))
-	return secErr == nil && msErr == nil && !at.Before(since) &&
+	return at, secErr == nil && msErr == nil && !at.Before(since) &&
 		now.Sub(at) <= time.Second && !at.After(now)
 }
 
@@ -56,7 +56,8 @@ func watchEarlyHotword() {
 			scanner.Buffer(make([]byte, 8192), 256*1024)
 			for scanner.Scan() {
 				now := time.Now()
-				if !earlyHotwordEvent(scanner.Text(), since, now) ||
+				detectedAt, detected := earlyHotwordEvent(scanner.Text(), since, now)
+				if !detected ||
 					now.Sub(lastWake) < 1500*time.Millisecond ||
 					now.UnixNano() < cancelledWakeUntil.Load() ||
 					nativeHandoff.Load() != 0 ||
@@ -79,7 +80,8 @@ func watchEarlyHotword() {
 					continue
 				}
 				lastWake = now
-				go ctl.restartForEarlyHotword()
+				wakeUs := monotonicMicros() - time.Since(detectedAt).Microseconds()
+				go ctl.restartForEarlyHotword(wakeUs)
 			}
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
@@ -88,7 +90,7 @@ func watchEarlyHotword() {
 	}
 }
 
-func (c *controller) restartForEarlyHotword() {
+func (c *controller) restartForEarlyHotword(wakeUs int64) {
 	started := time.Now()
 	if c.busy() {
 		c.stopSession(true)
@@ -103,5 +105,5 @@ func (c *controller) restartForEarlyHotword() {
 		return
 	}
 	log.Printf("Native hotword accepted after %s", time.Since(started))
-	c.start()
+	c.startAfterNativeWake(nil, wakeUs)
 }

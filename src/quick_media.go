@@ -62,7 +62,15 @@ func quickMediaAction(text string) string {
 		"включи трек", "включить трек", "включи песню", "включить песню", "сыграй что нибудь", "включи что нибудь":
 		return "play"
 	}
+	if standalonePlayCommand(text) {
+		return "play"
+	}
 	return ""
+}
+
+func standalonePlayCommand(text string) bool {
+	phrase, _, ok := requestText(text)
+	return ok && (phrase == "play" || phrase == "плей" || phrase == "плэй")
 }
 func conversationDonePhrase(phrase string) bool {
 	switch phrase {

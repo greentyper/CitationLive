@@ -34,6 +34,7 @@ type nativeActivityGate struct {
 	allowStart         bool
 	frames, lastSpeech int
 	minEnd             int
+	quickWakeUntil     int
 	consecutive        int
 	lastPhase          string
 	background         []float64
@@ -159,7 +160,7 @@ func (g *nativeActivityGate) lastFeatures() (rms, zcr, low float64) {
 // audio to be worth submitting even if the user has already stopped speaking.
 // A short keyboard burst (30-60 ms) can look voice-like per frame; requiring a
 // sustained run keeps a single transient from qualifying the pre-roll.
-func (g *nativeActivityGate) preRollHasVoice(frames [][]byte) bool {
+func (g *nativeActivityGate) preRollHasVoice(frames [][]byte, minimum int) bool {
 	voice := 0
 	for _, frame := range frames {
 		rms, zcr, lowRatio := nativeFrameVoiceFeatures(frame)
@@ -167,7 +168,7 @@ func (g *nativeActivityGate) preRollHasVoice(frames [][]byte) bool {
 			voice++
 		}
 	}
-	return voice >= 16
+	return voice >= minimum
 }
 
 func (g *nativeActivityGate) markWakeBoundary() {
@@ -383,9 +384,11 @@ func (g *nativeActivityGate) observe(pcm []byte, phase string) nativeActivityEve
 	required := 11
 	if followup {
 		required = 6
+	} else if g.frames <= g.quickWakeUntil {
+		required = 7
 	}
 	if rms >= g.threshold*4 {
-		required = 8
+		required = min(required, 8)
 	}
 	if g.consecutive < required {
 		return nativeActivityEvent{}

@@ -678,7 +678,7 @@ func (c *controller) stopSession(forWake bool) {
 	c.mu.Unlock()
 	nativeHoldStart.Store(false)
 }
-func (c *controller) start() { c.startAfterNativeWake(nil) }
+func (c *controller) start() { c.startAfterNativeWake(nil, 0) }
 func (c *controller) startFromNativeHold() {
 	// Light Gemini's listening ring immediately on hold so AudioUI leaves
 	// assistant-idle with transition="" instead of defaulting to 001_hotword.
@@ -722,7 +722,7 @@ func (c *controller) startFromNativeHold() {
 		_ = grpcCall("StopAllTts", nil)
 	}()
 	nativeHoldStart.Store(true)
-	c.startAfterNativeWake(nativeStopped)
+	c.startAfterNativeWake(nativeStopped, 0)
 }
 func (c *controller) waitForIdle(timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
@@ -739,7 +739,7 @@ func (c *controller) waitForIdle(timeout time.Duration) bool {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
-func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}) {
+func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wakeUs int64) {
 	wakeStarted := time.Now()
 	if nativeStopped != nil && !c.waitForIdle(2*time.Second) {
 		log.Println("native wake dropped: previous session did not close in time")
@@ -759,6 +759,7 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}) {
 	generation := c.connectingGeneration
 	c.connectingCancel = connectingCancel
 	c.mu.Unlock()
+	touchStart := nativeHoldStart.Swap(false)
 	resetVoiceQueryBuffer()
 	defer func() {
 		connectingCancel()
@@ -770,7 +771,7 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}) {
 	}()
 	// Subscribe before any mixer/RPC work. Wake-event delivery can lag actual
 	// speech, so the bounded local pre-roll also preserves the command onset.
-	earlyMic, earlyError := openBufferedNativeCapture()
+	earlyMic, earlyError := openBufferedNativeCapture(wakeUs)
 	if earlyError != nil {
 		_ = ducking.Restore()
 		c.mu.Lock()
@@ -788,7 +789,7 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}) {
 			_ = ducking.Restore()
 		}
 	}()
-	if nativeHoldStart.Load() && earlyMic.wakeBoundaryUs != 0 {
+	if touchStart && earlyMic.wakeBoundaryUs != 0 {
 		// A touch hold has no spoken command before the cue. Keep only a short
 		// onset; the full hardware-wake pre-roll is room audio or music from
 		// before the request and must not become part of the command.
@@ -841,9 +842,11 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}) {
 		}
 	}
 	resetWakeSFXTracking()
-	go playWakeSFX(isRecentDJWake())
+	djWake := isRecentDJWake()
+	keepWakeSpeech := wakeUs != 0 && !touchStart && !djWake && usingNativeCaptureService()
+	go playWakeSFX(djWake, keepWakeSpeech)
 	log.Printf("Wake cue dispatched after %s", time.Since(wakeStarted))
-	if !cfg.NativeBehavior {
+	if !cfg.NativeBehavior && !keepWakeSpeech {
 		go playRandomCue()
 	}
 	c.setPhase("listening")
@@ -1146,7 +1149,7 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}) {
 		maxAppliedGain := baseGain
 		postWakeFrames := 0
 		wakeBoundaryUs := earlyMic.wakeBoundaryUs
-		if isRecentDJWake() {
+		if djWake {
 			wakeBoundaryUs = earlyMic.uploadAfterUs
 		}
 		wakeBoundaryPassed := false
@@ -1181,7 +1184,7 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}) {
 				// room tail is still inside the echo guard. The pre-roll was
 				// collected during the guard; recover it instead of losing the
 				// first word.
-				if activityGate.preRollHasVoice(activityPreRoll) {
+				if activityGate.preRollHasVoice(activityPreRoll, 16) {
 					activityGate.forceStart()
 					preRollStarted = true
 					followUpEchoRecoveries++
@@ -1192,18 +1195,9 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}) {
 			// Wake/random cue audio is played outside session.play. Buffered
 			// pre-roll is processed after the cue has already finished, so use
 			// its timestamp window rather than a short real-time flag.
-			inWakeCueGuard := false
-			if cueStart, cueEnd := lastWakeSFXStartUs.Load(), lastWakeSFXEndUs.Load(); cueStart != 0 && cueEnd > cueStart {
-				ts := timestamp
-				if ts == 0 {
-					ts = nowUs
-				}
-				if ts >= cueStart && ts <= cueEnd {
-					inEchoGuard = true
-					inWakeCueGuard = true
-				}
-			}
-			listening := phase == "listening" && !inEchoGuard
+			inWakeCueGuard := wakeCueBlocksCapture(keepWakeSpeech, localCuePlaying.Load(), timestamp, nowUs,
+				lastWakeSFXStartUs.Load(), lastWakeSFXEndUs.Load())
+			listening := phase == "listening" && !inEchoGuard && !inWakeCueGuard
 			processor.listening.Store(listening)
 			filtered, e := processor.process(frame, timestamp)
 			if e != nil {
@@ -1216,7 +1210,7 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}) {
 			if activityGate != nil && !usingNativeCaptureService() {
 				dcFilter.apply(filtered)
 			}
-			if localCuePlaying.Load() || inWakeCueGuard {
+			if inWakeCueGuard {
 				// Never upload our own wake cue as a user command. The cue is
 				// played to confirm activation; the model must not answer it.
 				continue
@@ -1234,6 +1228,11 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}) {
 				if !wakeBoundaryPassed && (wakeBoundaryUs == 0 || timestamp >= wakeBoundaryUs) {
 					wakeBoundaryPassed = true
 					activityGate.markWakeBoundary()
+					minimumVoice := 16
+					if keepWakeSpeech {
+						minimumVoice = 8
+						activityGate.quickWakeUntil = activityGate.frames + 80
+					}
 					// The wake boundary re-arms the gate for this session.
 					nativeAllowStart.Store(true)
 					// A quick "Hey Google, <command>" can be entirely in the
@@ -1241,8 +1240,7 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}) {
 					// speech that may never come. A touch-panel hold has no
 					// command before the cue, so its pre-roll is silence or
 					// our own cue and must not open a turn.
-					touchStart := nativeHoldStart.Swap(false)
-					if len(activityPreRoll) > 0 && !touchStart {
+					if !touchStart && activityGate.preRollHasVoice(activityPreRoll, minimumVoice) {
 						activityGate.forceStart()
 						// Wake-only pre-roll must leave time for the actual command.
 						activityGate.minEnd = activityGate.frames + 150
@@ -1253,11 +1251,7 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}) {
 					activityGate.observeDuckedBackground(filtered)
 				}
 				activityPhase := phase
-				// The short wake cue is allowed through: the user often starts
-				// speaking as soon as the LED turns blue, and cutting that
-				// window makes the first words disappear. Post-reply TTS echo
-				// still gets the playback-tail phase.
-				if phase == "listening" && inEchoGuard && !inWakeCueGuard {
+				if phase == "listening" && inEchoGuard {
 					activityPhase = "playback-tail"
 				}
 				if phase == "listening" && nativeAwaitingResult.Load() {
@@ -1461,7 +1455,7 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}) {
 					// turn (before the wake boundary, or inside a follow-up
 					// window). Otherwise keyboard noise would build a buffer
 					// that gets uploaded with the next real turn.
-					if phase == "listening" && (listening || inWakeCueGuard) && (nativeAllowStart.Load() || !wakeBoundaryPassed) {
+					if listening && (nativeAllowStart.Load() || !wakeBoundaryPassed) {
 						activityPreRoll = append(activityPreRoll, filtered)
 						// Keep 400 ms of wake pre-roll. A continuous
 						// "Hey Google, <command>" can start well before the
@@ -1722,6 +1716,11 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}) {
 					action := ""
 					if !echoTranscript && (meaningfulInput.Load() || requestGuard.allowResponse()) {
 						action = quickMediaAction(inputText)
+						if action == "play" && standalonePlayCommand(inputText) &&
+							(!usingNativeCaptureService() || nativeInputActive.Load()) {
+							// The next transcription fragment may be a track title.
+							action = ""
+						}
 					}
 					if !echoTranscript && (meaningfulInput.Load() || requestGuard.allowResponse()) && isStopCommand(inputText) {
 						if isMediaPauseCommand(inputText) {
@@ -2425,7 +2424,7 @@ func watch() {
 							ctl.stopSession(true)
 						}
 						// Capture must subscribe at the wake event, before RPC timeouts.
-						go ctl.startAfterNativeWake(nativeStopped)
+						go ctl.startAfterNativeWake(nativeStopped, monotonicMicros())
 					}
 					continue
 				}

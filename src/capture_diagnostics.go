@@ -431,12 +431,14 @@ func openSessionWithPreRoll(ring *AudioRingBuffer) (chan []byte, error) {
 	return ch, nil
 }
 
-func openBufferedNativeCapture() (*nativeCapture, error) {
+func openBufferedNativeCapture(wakeUs int64) (*nativeCapture, error) {
 	if globalCaptureWorker.isRunning() {
 		// Gemini Live setup can take ~2 s after the hotword. Keep enough
 		// pre-roll to cover the command spoken during that gap, not just the
 		// wake word. The ring is 4 s; upload the last 2.5 s.
-		wakeUs := monotonicMicros()
+		if wakeUs == 0 {
+			wakeUs = monotonicMicros()
+		}
 		capture, err := globalCaptureWorker.subscribe(300)
 		if capture != nil {
 			preRollUs := int64(2500000)

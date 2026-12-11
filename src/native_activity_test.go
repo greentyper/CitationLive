@@ -76,13 +76,13 @@ func TestPreRollVoiceDetection(t *testing.T) {
 		noise = append(noise, noiseFixture(80))
 	}
 	gate := newNativeActivityGate()
-	if !gate.preRollHasVoice(voice) {
+	if !gate.preRollHasVoice(voice, 16) {
 		t.Fatal("quiet voice pre-roll was not detected")
 	}
-	if gate.preRollHasVoice(noise) {
+	if gate.preRollHasVoice(noise, 16) {
 		t.Fatal("rustle pre-roll was treated as voice")
 	}
-	if gate.preRollHasVoice(nil) {
+	if gate.preRollHasVoice(nil, 16) {
 		t.Fatal("empty pre-roll was treated as voice")
 	}
 }

@@ -16,7 +16,7 @@ func TestMicrophoneWakeUsesWorkerDuringReconnect(t *testing.T) {
 	t.Cleanup(func() { globalCaptureWorker = old })
 	w := &persistentCaptureWorker{running: true, ring: NewAudioRingBuffer(400), subscribers: make(map[uint64]chan captureFrame)}
 	globalCaptureWorker = w
-	capture, err := openBufferedNativeCapture()
+	capture, err := openBufferedNativeCapture(0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,12 +68,13 @@ func TestMicrophonePreRollAndConnectionBacklogAreContiguous(t *testing.T) {
 		binary.LittleEndian.PutUint16(frame, uint16(i))
 		w.ring.WriteFrame(frame, now-int64(300-i)*10000)
 	}
-	capture, err := openBufferedNativeCapture()
+	detected := now - 85000
+	capture, err := openBufferedNativeCapture(detected)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer capture.close()
-	if capture.wakeBoundaryUs < now || capture.wakeBoundaryUs-capture.uploadAfterUs < 2500000 {
+	if capture.wakeBoundaryUs != detected || capture.wakeBoundaryUs-capture.uploadAfterUs != 2500000 {
 		t.Fatal("wake boundary incorrectly derived from pre-roll length")
 	}
 	for i := 300; i < 800; i++ {
@@ -87,6 +88,38 @@ func TestMicrophonePreRollAndConnectionBacklogAreContiguous(t *testing.T) {
 		frame, _, err := capture.read()
 		if err != nil || int(binary.LittleEndian.Uint16(frame)) != i {
 			t.Fatalf("missing/reordered frame %d: %v", i, err)
+		}
+	}
+}
+
+func TestMicrophoneKeepsSpeechBeforeAndDuringShortHotwordCue(t *testing.T) {
+	const cueStart, cueEnd = 1000000, 1430000
+	if wakeCueBlocksCapture(false, true, cueStart-10000, cueStart, cueStart, cueEnd) {
+		t.Fatal("playing the cue discarded buffered speech captured before it")
+	}
+	if wakeCueBlocksCapture(true, true, cueStart+20000, cueStart+20000, cueStart, cueEnd) {
+		t.Fatal("firmware echo-cancelled microphone discarded speech overlapping the short cue")
+	}
+	if !wakeCueBlocksCapture(false, false, cueStart+20000, cueEnd, cueStart, cueEnd) {
+		t.Fatal("legacy cue audio lost timestamp protection")
+	}
+}
+
+func TestShortNativeWakeOpensForBriefSpeechButNotTheCue(t *testing.T) {
+	gate := newNativeActivityGate()
+	gate.markWakeBoundary()
+	gate.quickWakeUntil = 80
+	cue := resample24kTo16k(shortHotwordCue)
+	for len(cue) >= 320 {
+		if gate.observe(cue[:320], "listening").start {
+			t.Fatal("the wake tone was treated as speech")
+		}
+		cue = cue[320:]
+	}
+	for i := 1; i <= 7; i++ {
+		event := gate.observe(voiceFixture(16), "listening")
+		if event.start != (i == 7) {
+			t.Fatalf("short speech activity start=%v at frame %d", event.start, i)
 		}
 	}
 }
