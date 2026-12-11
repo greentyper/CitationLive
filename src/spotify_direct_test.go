@@ -14,6 +14,19 @@ type spotifyTestTransport func(*http.Request) (*http.Response, error)
 
 func (f spotifyTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+func TestSavedSpotifyPairingDoesNotReportReceiverReady(t *testing.T) {
+	old := spotifyNativeHTTP
+	t.Cleanup(func() { spotifyNativeHTTP = old })
+	spotifyNativeHTTP = &http.Client{Transport: spotifyTestTransport(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader(""))}, nil
+	})}
+	client := &spotifyClient{deviceID: "previously-paired"}
+	paired, ready := client.connectionStatus(context.Background())
+	if !paired || ready {
+		t.Fatalf("cached pairing reported paired=%v receiver_ready=%v", paired, ready)
+	}
+}
+
 func TestWakeSpotifyProbeHasShortDeadline(t *testing.T) {
 	old := spotifyNativeHTTP
 	t.Cleanup(func() { spotifyNativeHTTP = old })

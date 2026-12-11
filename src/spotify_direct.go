@@ -45,11 +45,16 @@ type spotifyClient struct {
 var directSpotify = &spotifyClient{paired: true, http: &http.Client{Timeout: 10 * time.Second}, token: spotifyNativeToken}
 
 func (s *spotifyClient) connected() bool {
-	if native := readSpotifyNative(); native.DeviceID != "" {
+	paired, _ := s.connectionStatus(context.Background())
+	return paired
+}
+
+func (s *spotifyClient) connectionStatus(ctx context.Context) (paired, receiverReady bool) {
+	if native := readSpotifyNativeContext(ctx); native.DeviceID != "" {
 		s.rememberDevice(native.DeviceID)
-		return true
+		return true, true
 	}
-	return s.savedDevice() != ""
+	return s.savedDevice() != "", false
 }
 
 func (s *spotifyClient) rememberDevice(id string) {
@@ -57,9 +62,15 @@ func (s *spotifyClient) rememberDevice(id string) {
 		return
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.deviceID == id {
+		return
+	}
+	if err := writeAtomicFile(filepath.Join(stateDirectory, "spotify-device.json"), []byte(id), 0600); err != nil {
+		log.Println("Spotify device state:", clean(err))
+		return
+	}
 	s.deviceID = id
-	s.mu.Unlock()
-	_ = writeAtomicFile(filepath.Join(stateDirectory, "spotify-device.json"), []byte(id), 0600)
 }
 
 func (s *spotifyClient) savedDevice() string {

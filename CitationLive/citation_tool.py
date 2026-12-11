@@ -1034,23 +1034,30 @@ def setup_spotify(adb_serial):
     print(ui('Откройте настройки Spotify. Если указан код привязки, подтвердите его в том же аккаунте.',
              'Open Spotify settings. If a pairing code is displayed, confirm it in the same account.'))
     open_page('http://127.0.0.1:28766/spotify/setup')
+    paired = False
 
     def check_spotify_connected():
+        nonlocal paired
         try:
             p = subprocess.run([str(ADB), '-s', adb_serial, 'shell',
                                 'curl -fsS --max-time 3 http://127.0.0.1:8766/spotify/status'],
-                               capture_output=True, text=True, errors='replace', timeout=5)
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace', timeout=5)
             if p.returncode:
                 return False
             status = json.loads(p.stdout)
         except (subprocess.TimeoutExpired, ValueError):
             return False
-        return (isinstance(status, dict) and status.get('connected') is True
-                and status.get('receiver_ready') is True)
+        if not isinstance(status, dict):
+            return False
+        paired = status.get('connected') is True
+        return paired and status.get('receiver_ready') is True
 
     ready = spinner_wait("Ожидание подтверждения привязки Spotify...", check_spotify_connected, timeout=120, interval=2.0)
     if ready:
         log("Spotify успешно подключён и авторизован на колонке!", 'OK')
+    elif paired:
+        log(ui('Привязка Spotify сохранена, но проигрыватель колонки сейчас недоступен.',
+               'Spotify pairing is saved, but the speaker receiver is currently unavailable.'), 'WARN')
     else:
         log("Привязка не завершена за 2 минуты. Вы можете повторить попытку позже через меню [5].", 'WARN')
 

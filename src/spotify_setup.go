@@ -12,6 +12,7 @@ var spotifySetupPage = template.Must(template.New("spotify").Parse(`<!doctype ht
 <style>body{font:18px system-ui;max-width:42rem;margin:3rem auto;padding:1rem;background:#111827;color:#eef2ff}a{color:#55e883}code{font-size:1.4em}</style>
 <h1>Spotify на колонке</h1>
 {{if .Ready}}<p>Колонка привязана. Скажите «включи музыку».</p>
+{{else if .Paired}}<p>Привязка сохранена. Проигрыватель сейчас недоступен.</p>
 {{else if .Link}}<p>Откройте <a href="{{.Link}}" target="_blank" rel="noopener noreferrer">spotify.com/pair</a>, войдите в свой аккаунт Spotify и подтвердите код <code>{{.Code}}</code>.</p>
 <p><a href="/spotify/setup">Проверить подключение</a></p>
 {{else}}<p>Пока нет кода привязки. <a href="/spotify/setup">Обновите страницу</a> через несколько секунд.</p>{{end}}
@@ -57,11 +58,12 @@ func registerSpotifyHandlers() {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
+		paired, ready := directSpotify.connectionStatus(r.Context())
 		view := struct {
-			Ready      bool
-			Code, Link string
-		}{Ready: directSpotify.connected()}
-		if !view.Ready {
+			Ready, Paired bool
+			Code, Link    string
+		}{Ready: ready, Paired: paired}
+		if !view.Paired {
 			view.Code, view.Link = spotifyNativePairing()
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -69,8 +71,9 @@ func registerSpotifyHandlers() {
 		_ = spotifySetupPage.Execute(w, view)
 	})
 	http.HandleFunc("/spotify/status", func(w http.ResponseWriter, r *http.Request) {
-		ready := directSpotify.connected()
+		paired, ready := directSpotify.connectionStatus(r.Context())
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(M{"connected": ready, "receiver_ready": ready})
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(M{"connected": paired, "receiver_ready": ready})
 	})
 }

@@ -68,7 +68,7 @@ func spotifyNativeCommand(ctx context.Context, action string, args M) error {
 // Spotify Connect keeps manually queued tracks when a new context is loaded.
 // Clear them without releasing the active Connect device during replacement.
 func resetSpotifyBeforePlay(ctx context.Context) error {
-	native := readSpotifyNative()
+	native := readSpotifyNativeContext(ctx)
 	if native.ContextURI == "" && native.Track.URI == "" {
 		return nil
 	}
@@ -134,7 +134,7 @@ func playSpotifyNative(ctx context.Context, selection M, device, uri, kind strin
 		attempts = 45
 	}
 	for attempt := 0; attempt < attempts; attempt++ {
-		status := readSpotifyNative()
+		status := readSpotifyNativeContext(ctx)
 		playback := status.playback()
 		matches := (kind == "track" && status.Track.URI == uri) || (kind != "track" && status.ContextURI == uri)
 		if status.DeviceID == device && playback.State == "PLAYING" && matches {
