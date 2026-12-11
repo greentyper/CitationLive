@@ -1098,13 +1098,13 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wakeUs 
 		var activityPreRoll [][]byte
 		var audioBatch nativeAudioBatch
 		sendActivityEnd := func() bool {
+			nativeInputActive.Store(false)
+			nativeAllowStart.Store(false)
+			nativeAwaitingResult.Store(true)
 			if err := s.send(M{"realtimeInput": M{"activityEnd": M{}}}); err != nil {
 				cancel()
 				return false
 			}
-			nativeInputActive.Store(false)
-			nativeAwaitingResult.Store(true)
-			nativeAllowStart.Store(false)
 			// Only an accepted transcript proves a real user turn. Post-wake
 			// VAD evidence alone is noise-sensitive and must not extend the
 			// session.
@@ -1912,11 +1912,22 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wakeUs 
 					continue
 				}
 				if isSilentOrEmptyOutput(outputText) && musicSelection == nil {
-					nativeAwaitingResult.Store(false)
+					inputEnded := nativeAwaitingResult.Swap(false)
 					pendingTurnComplete = false
 					requestGuard.reset()
 					s.stopPlayer()
 					c.setPhase("listening")
+					if inputEnded && isInitialWake.Load() && !meaningfulInput.Load() {
+						// A silent turn after hotword/room audio ended local input,
+						// but the first command is still pending. Keep the existing
+						// idle deadline and listen for fresh speech.
+						inputText, outputText = "", ""
+						pendingToolCalls = nil
+						postWakeSpeech.Store(false)
+						commands.end()
+						nativeAllowStart.Store(true)
+						log.Println("Silent wake turn; microphone rearmed for first command")
+					}
 					continue
 				}
 				if !allowTurnResponse() {

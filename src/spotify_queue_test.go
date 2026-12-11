@@ -10,6 +10,8 @@ func TestQuickMediaNewMusicAndTransport(t *testing.T) {
 		"Вруби музыку в Spotify":       "play",
 		"Play music":                   "play",
 		"Хэй гугл плэй":                "play",
+		"Эй, Google, плей.":            "play",
+		"Эй, Google, плей ABBA":        "",
 		"Hey Google, play":             "play",
 		"HeyGooglePlay":                "play",
 		"Hey Google, play ABBA":        "",

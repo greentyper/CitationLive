@@ -37,7 +37,7 @@ var languageWakePhrases = []string{
 	"hey google", "okay google", "ok google", "hey dj", "okay dj", "ok dj",
 	"хэй гугл", "хей гугл", "окей гугл", "окэй гугл", "эй гугл", "ок гугл",
 	"хэй гугол", "хей гугол", "окей гугол", "окэй гугол", "эй гугол", "ок гугол",
-	"hey гугл", "okay гугл", "ok гугл", "хэй google", "хей google", "окей google", "окэй google",
+	"hey гугл", "okay гугл", "ok гугл", "хэй google", "хей google", "эй google", "окей google", "окэй google", "ок google",
 	"хэй диджей", "хей диджей", "эй диджей", "окей диджей", "окэй диджей", "ок диджей",
 	"hey диджей", "okay диджей", "ok диджей", "hey dj", "okay dj", "ok dj",
 }
@@ -65,9 +65,6 @@ var compactWakePrefixes = []string{
 // false when the text uses a script outside the supported Russian/Latin set.
 func requestText(text string) (spaced, compact string, ok bool) {
 	lower := strings.ToLower(text)
-	for _, wake := range languageWakePhrases {
-		lower = strings.ReplaceAll(lower, wake, " ")
-	}
 	var b strings.Builder
 	for _, r := range lower {
 		r = foldLatinAccents(r)
@@ -84,6 +81,10 @@ func requestText(text string) (spaced, compact string, ok bool) {
 		}
 	}
 	spaced = strings.Join(strings.Fields(b.String()), " ")
+	for _, wake := range languageWakePhrases {
+		spaced = strings.ReplaceAll(spaced, wake, " ")
+	}
+	spaced = strings.Join(strings.Fields(spaced), " ")
 	for {
 		trimmed := stripLeadingRequestFiller(spaced)
 		if trimmed == spaced {
