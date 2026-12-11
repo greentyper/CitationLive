@@ -521,6 +521,7 @@ type session struct {
 	mic            *nativeCapture
 	activity       chan struct{}
 	inputClosed    atomic.Bool
+	wakeRestart    atomic.Bool
 	echoGuardUntil atomic.Int64
 }
 
@@ -659,12 +660,18 @@ func led(name string) {
 	_, _ = wampCall("com.harman.ledAnimate", name)
 }
 func (c *controller) stop() {
+	c.stopSession(false)
+}
+func (c *controller) stopSession(forWake bool) {
 	c.mu.Lock()
 	if c.connectingCancel != nil {
 		c.connectingCancel()
 	}
 	s := c.active
 	if s != nil {
+		if forWake {
+			s.wakeRestart.Store(true)
+		}
 		s.cancel()
 		s.conn.Close()
 	}
@@ -733,6 +740,7 @@ func (c *controller) waitForIdle(timeout time.Duration) bool {
 	}
 }
 func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}) {
+	wakeStarted := time.Now()
 	if nativeStopped != nil && !c.waitForIdle(2*time.Second) {
 		log.Println("native wake dropped: previous session did not close in time")
 		nativeHoldStart.Store(false)
@@ -788,17 +796,18 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}) {
 	}
 	// Overlap the cloud handshake with local ducking, Google cancellation and
 	// LED setup. Capture is already subscribed, so no command audio is lost.
-	musicAtWake := nativeMusicPlayingFast()
 	setupStarted := time.Now()
 	type cloudConnectionResult struct {
-		conn *websocket.Conn
-		err  error
+		conn        *websocket.Conn
+		err         error
+		musicAtWake bool
 	}
 	cloudReady := make(chan cloudConnectionResult)
 	go func() {
+		musicAtWake := nativeMusicPlayingFast()
 		conn, err := cloudContextActivity(connectingCtx, usingNativeCaptureService(), musicAtWake)
 		select {
-		case cloudReady <- cloudConnectionResult{conn, err}:
+		case cloudReady <- cloudConnectionResult{conn: conn, err: err, musicAtWake: musicAtWake}:
 		case <-connectingCtx.Done():
 			if conn != nil {
 				conn.Close()
@@ -829,15 +838,17 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}) {
 	}
 	resetWakeSFXTracking()
 	go playWakeSFX(isRecentDJWake())
+	log.Printf("Wake cue dispatched after %s", time.Since(wakeStarted))
 	if !cfg.NativeBehavior {
 		go playRandomCue()
 	}
 	c.setPhase("listening")
 	var conn *websocket.Conn
 	var err error
+	var musicAtWake bool
 	select {
 	case result := <-cloudReady:
-		conn, err = result.conn, result.err
+		conn, err, musicAtWake = result.conn, result.err, result.musicAtWake
 	case <-connectingCtx.Done():
 		c.setPhase("idle")
 		return
@@ -975,8 +986,9 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}) {
 			_ = releaseMusicSilence()
 		}
 		_ = ducking.Restore()
-		audioContentPlaying := (musicAtWake && !mediaStopped) || musicStarted || musicSelection != nil || (!mediaStopped && nativeMusicPlaying())
-		if !audioContentPlaying {
+		audioContentPlaying := (musicAtWake && !mediaStopped) || musicStarted || musicSelection != nil
+		playEndCue := !s.wakeRestart.Load() && !audioContentPlaying && (mediaStopped || !nativeMusicPlayingFast())
+		if playEndCue && !s.wakeRestart.Load() {
 			go playEndSessionSFX()
 		}
 		c.setPhase("idle")
@@ -2404,7 +2416,7 @@ func watch() {
 						lastVoice = voiceState
 						if ctl.busy() {
 							log.Println("Wake word received while busy; interrupting prior session")
-							ctl.stop()
+							ctl.stopSession(true)
 						}
 						// Capture must subscribe at the wake event, before RPC timeouts.
 						go ctl.startAfterNativeWake(nativeStopped)

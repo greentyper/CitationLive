@@ -89,22 +89,19 @@ func watchEarlyHotword() {
 }
 
 func (c *controller) restartForEarlyHotword() {
+	started := time.Now()
 	if c.busy() {
-		c.stop()
+		c.stopSession(true)
 		// stop only cancels. The old session still owns the controller
 		// until capture and playback cleanup have both finished.
-		deadline := time.Now().Add(2 * time.Second)
-		for c.busy() {
-			if time.Now().After(deadline) {
-				log.Println("native hotword restart timed out waiting for the previous session")
-				return
-			}
-			time.Sleep(10 * time.Millisecond)
+		if !c.waitForIdle(2 * time.Second) {
+			log.Println("native hotword restart timed out waiting for the previous session")
+			return
 		}
 	}
 	if time.Now().UnixNano() < cancelledWakeUntil.Load() {
 		return
 	}
-	log.Println("native hotword accepted before Google interaction")
+	log.Printf("Native hotword accepted after %s", time.Since(started))
 	c.start()
 }

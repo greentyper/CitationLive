@@ -5,7 +5,7 @@ exec 200>&-
 # The supervisor loop and its monitor can call this script at the same time.
 # Serialize them so two capture processes never compete for the microphone.
 exec 201>"/tmp/citation-native-capture.lock"
-flock -w 8 201 || exit 1
+flock -n 201 || exit 1
 app=/data/opt/citation-gemini
 wanted="--alsa-input-device=mics_gva"
 delay="--voice-call-aec-delay-params=96:48"

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -13,18 +14,24 @@ func nativeMusicPlaying() bool {
 	return nativeMusicPlayingWithin(4 * time.Second)
 }
 
-// nativeMusicPlayingFast bounds the WAMP fallback used on the activation path.
-// The direct Spotify status is local; only an unknown status needs the native
-// state call, and that call must not hold up touch feedback for seconds.
+// nativeMusicPlayingFast leaves time for both local Spotify and native WAMP.
 func nativeMusicPlayingFast() bool {
 	return nativeMusicPlayingWithin(400 * time.Millisecond)
 }
 
 func nativeMusicPlayingWithin(timeout time.Duration) bool {
-	if native := readSpotifyNative(); native.Available && !native.Stopped && !native.Paused && (native.Track.URI != "" || native.ContextURI != "") {
+	deadline := time.Now().Add(timeout)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout/2)
+	native := readSpotifyNativeContext(ctx)
+	cancel()
+	if native.Available && !native.Stopped && !native.Paused && (native.Track.URI != "" || native.ContextURI != "") {
 		return true
 	}
-	r, e := wampCallTimeout(timeout, "com.harman.stateGet", M{})
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return false
+	}
+	r, e := wampCallTimeout(remaining, "com.harman.stateGet", M{})
 	if e != nil || len(r) < 5 {
 		return false
 	}

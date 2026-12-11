@@ -7,11 +7,30 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 type spotifyTestTransport func(*http.Request) (*http.Response, error)
 
 func (f spotifyTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestWakeSpotifyProbeHasShortDeadline(t *testing.T) {
+	old := spotifyNativeHTTP
+	t.Cleanup(func() { spotifyNativeHTTP = old })
+	spotifyNativeHTTP = &http.Client{Transport: spotifyTestTransport(func(r *http.Request) (*http.Response, error) {
+		deadline, ok := r.Context().Deadline()
+		if !ok || time.Until(deadline) > 400*time.Millisecond {
+			t.Fatal("Spotify status can block the wake path")
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{"context_uri":"spotify:playlist:test"}`)),
+		}, nil
+	})}
+	if !nativeMusicPlayingFast() {
+		t.Fatal("active Spotify playback was not recognized")
+	}
+}
 
 func TestDirectClientRefusesPublicWebAPI(t *testing.T) {
 	client := &spotifyClient{paired: true, deviceID: "citation", token: func(context.Context) (string, error) { return "test", nil }}
