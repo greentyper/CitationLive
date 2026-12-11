@@ -53,6 +53,11 @@ PRESETS = {
         "servers": ["179.254.166.171", "164.5.224.81"],
         "doh": "https://dns.malw.link/dns-query",
     },
+    "geohide-us": {
+        "label": "GeoHide US",
+        "servers": ["192.255.159.240", "192.255.159.241"],
+        "doh": "https://us.geohide.ru/dns-query",
+    },
     "geohide": {
         "label": "GeoHide EU",
         "servers": ["143.20.64.192", "5.175.161.40", "37.221.93.141", "31.25.239.132"],
