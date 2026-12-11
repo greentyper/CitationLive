@@ -87,6 +87,30 @@ func TestPreRollVoiceDetection(t *testing.T) {
 	}
 }
 
+func TestWakePreRollRequiresRecentSustainedVoiceAboveFloor(t *testing.T) {
+	const frames = 100
+	gate := newNativeActivityGate()
+	gate.noiseFloor = 8
+	preRoll := make([][]byte, frames)
+	for i := range preRoll {
+		preRoll[i] = voiceFixture(9)
+	}
+	loud := voiceFixture(24)
+	for i := 0; i < 10; i++ {
+		preRoll[i] = loud            // An old conversation should not start a new turn.
+		preRoll[frames-1-i*3] = loud // Scattered transients are not a word.
+	}
+	if gate.wakePreRollHasVoice(preRoll, 8) {
+		t.Fatal("room audio or scattered transients opened a wake turn")
+	}
+	for i := frames - 8; i < frames; i++ {
+		preRoll[i] = voiceFixture(16)
+	}
+	if !gate.wakePreRollHasVoice(preRoll, 8) {
+		t.Fatal("short spoken word at the wake boundary was lost")
+	}
+}
+
 func TestNativeActivityStartsInactive(t *testing.T) {
 	g := newNativeActivityGate()
 	if g.active {

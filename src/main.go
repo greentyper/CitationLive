@@ -789,11 +789,13 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wakeUs 
 			_ = ducking.Restore()
 		}
 	}()
-	if touchStart && earlyMic.wakeBoundaryUs != 0 {
-		// A touch hold has no spoken command before the cue. Keep only a short
-		// onset; the full hardware-wake pre-roll is room audio or music from
-		// before the request and must not become part of the command.
-		earlyMic.uploadAfterUs = earlyMic.wakeBoundaryUs - 300000
+	if wakeUs == 0 && earlyMic.wakeBoundaryUs != 0 && !isRecentDJWake() {
+		// A manual start must wait for new speech, regardless of earlier room
+		// audio. A touch hold can retain a short onset for a later real turn.
+		earlyMic.uploadAfterUs = earlyMic.wakeBoundaryUs
+		if touchStart {
+			earlyMic.uploadAfterUs -= 300000
+		}
 	}
 	// Overlap the cloud handshake with local ducking, Google cancellation and
 	// LED setup. Capture is already subscribed, so no command audio is lost.
@@ -844,7 +846,7 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wakeUs 
 	resetWakeSFXTracking()
 	djWake := isRecentDJWake()
 	keepWakeSpeech := wakeUs != 0 && !touchStart && !djWake && usingNativeCaptureService()
-	go playWakeSFX(djWake, keepWakeSpeech)
+	go playWakeSFX(djWake)
 	log.Printf("Wake cue dispatched after %s", time.Since(wakeStarted))
 	if !cfg.NativeBehavior && !keepWakeSpeech {
 		go playRandomCue()
@@ -1195,8 +1197,13 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wakeUs 
 			// Wake/random cue audio is played outside session.play. Buffered
 			// pre-roll is processed after the cue has already finished, so use
 			// its timestamp window rather than a short real-time flag.
-			inWakeCueGuard := wakeCueBlocksCapture(keepWakeSpeech, localCuePlaying.Load(), timestamp, nowUs,
-				lastWakeSFXStartUs.Load(), lastWakeSFXEndUs.Load())
+			cueEndUs := lastWakeSFXEndUs.Load()
+			if keepWakeSpeech && cueEndUs != 0 {
+				cueEndUs += 300000 // The audible wake cue has a longer room tail.
+			}
+			cueOverlap := wakeCueOverlapsFrame(localCuePlaying.Load(), timestamp, nowUs,
+				lastWakeSFXStartUs.Load(), cueEndUs)
+			inWakeCueGuard := cueOverlap && !keepWakeSpeech
 			listening := phase == "listening" && !inEchoGuard && !inWakeCueGuard
 			processor.listening.Store(listening)
 			filtered, e := processor.process(frame, timestamp)
@@ -1240,7 +1247,7 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wakeUs 
 					// speech that may never come. A touch-panel hold has no
 					// command before the cue, so its pre-roll is silence or
 					// our own cue and must not open a turn.
-					if !touchStart && activityGate.preRollHasVoice(activityPreRoll, minimumVoice) {
+					if wakeUs != 0 && !touchStart && activityGate.wakePreRollHasVoice(activityPreRoll, minimumVoice) {
 						activityGate.forceStart()
 						// Wake-only pre-roll must leave time for the actual command.
 						activityGate.minEnd = activityGate.frames + 150
@@ -1262,7 +1269,7 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wakeUs 
 				// Re-arm only from session policy: the wake boundary or an
 				// explicit follow-up question.
 				activityGate.allowStart = nativeAllowStart.Load()
-				activity = activityGate.observe(filtered, activityPhase)
+				activity = activityGate.observeWithWakeCue(filtered, activityPhase, cueOverlap)
 				if preRollStarted {
 					if !activity.end {
 						activity.start = true
@@ -1461,6 +1468,9 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wakeUs 
 						// "Hey Google, <command>" can start well before the
 						// wake event is delivered to this process.
 						limit := 40
+						if keepWakeSpeech && isInitialWake.Load() {
+							limit = 130
+						}
 						if !wakeBoundaryPassed {
 							limit = 300
 						}

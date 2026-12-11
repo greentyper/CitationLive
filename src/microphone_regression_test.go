@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"testing"
 	"time"
@@ -92,32 +93,33 @@ func TestMicrophonePreRollAndConnectionBacklogAreContiguous(t *testing.T) {
 	}
 }
 
-func TestMicrophoneKeepsSpeechBeforeAndDuringShortHotwordCue(t *testing.T) {
-	const cueStart, cueEnd = 1000000, 1430000
-	if wakeCueBlocksCapture(false, true, cueStart-10000, cueStart, cueStart, cueEnd) {
-		t.Fatal("playing the cue discarded buffered speech captured before it")
+func TestMicrophoneIdentifiesFramesOverlappingHotwordCue(t *testing.T) {
+	const cueStart, cueEnd = 1000000, 1900000
+	if wakeCueOverlapsFrame(true, cueStart-10000, cueStart, cueStart, cueEnd) {
+		t.Fatal("playing the cue marked buffered speech captured before it")
 	}
-	if wakeCueBlocksCapture(true, true, cueStart+20000, cueStart+20000, cueStart, cueEnd) {
-		t.Fatal("firmware echo-cancelled microphone discarded speech overlapping the short cue")
-	}
-	if !wakeCueBlocksCapture(false, false, cueStart+20000, cueEnd, cueStart, cueEnd) {
-		t.Fatal("legacy cue audio lost timestamp protection")
+	if !wakeCueOverlapsFrame(false, cueStart+20000, cueEnd, cueStart, cueEnd) {
+		t.Fatal("buffered cue audio lost timestamp protection")
 	}
 }
 
-func TestShortNativeWakeOpensForBriefSpeechButNotTheCue(t *testing.T) {
+func TestNativeWakeOpensForBriefSpeech(t *testing.T) {
 	gate := newNativeActivityGate()
 	gate.markWakeBoundary()
 	gate.quickWakeUntil = 80
-	cue := resample24kTo16k(shortHotwordCue)
-	for len(cue) >= 320 {
-		if gate.observe(cue[:320], "listening").start {
-			t.Fatal("the wake tone was treated as speech")
+	for i := 0; i < 10; i++ {
+		if gate.observeWithWakeCue(voiceFixture(140), "listening", true).start {
+			t.Fatal("low, periodic cue echo opened the microphone request")
 		}
-		cue = cue[320:]
+	}
+	voice := voiceFixture(16)
+	for i := 0; i < len(voice)/2; i++ {
+		sample := int16(binary.LittleEndian.Uint16(voice[i*2:]))
+		harmonic := int16(15 * math.Sin(2*math.Pi*1000*float64(i)/16000))
+		binary.LittleEndian.PutUint16(voice[i*2:], uint16(150+sample+harmonic))
 	}
 	for i := 1; i <= 7; i++ {
-		event := gate.observe(voiceFixture(16), "listening")
+		event := gate.observeWithWakeCue(voice, "listening", true)
 		if event.start != (i == 7) {
 			t.Fatalf("short speech activity start=%v at frame %d", event.start, i)
 		}

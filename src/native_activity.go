@@ -171,6 +171,29 @@ func (g *nativeActivityGate) preRollHasVoice(frames [][]byte, minimum int) bool 
 	return voice >= minimum
 }
 
+// Only a sustained burst close to the hardware wake may open a turn from
+// buffered audio. The wider pre-roll is still available once speech starts.
+func (g *nativeActivityGate) wakePreRollHasVoice(frames [][]byte, minimum int) bool {
+	const recentFrames = 65
+	if len(frames) > recentFrames {
+		frames = frames[len(frames)-recentFrames:]
+	}
+	threshold := math.Max(7, g.noiseFloor*1.55)
+	consecutive := 0
+	for _, frame := range frames {
+		rms, zcr, lowRatio := nativeFrameVoiceFeatures(frame)
+		if !g.voiceLikeAt(rms, zcr, lowRatio, threshold) {
+			consecutive = 0
+			continue
+		}
+		consecutive++
+		if consecutive >= minimum {
+			return true
+		}
+	}
+	return false
+}
+
 func (g *nativeActivityGate) markWakeBoundary() {
 	g.active = false
 	g.started = false
@@ -206,13 +229,16 @@ func nativeFrameVoiceFeatures(pcm []byte) (rms, zcr, lowRatio float64) {
 	if n < 2 {
 		return 0, 0, 0
 	}
-	var sum, sum2, lowEnergy, totalEnergy, low, previous float64
+	var sum float64
+	for i := 0; i < n; i++ {
+		sum += float64(int16(binary.LittleEndian.Uint16(pcm[i*2:])))
+	}
+	offset := sum / float64(n)
+	var lowEnergy, totalEnergy, low, previous float64
 	crossings := 0
 	const alpha = 0.25
 	for i := 0; i < n; i++ {
-		v := float64(int16(binary.LittleEndian.Uint16(pcm[i*2:])))
-		sum += v
-		sum2 += v * v
+		v := float64(int16(binary.LittleEndian.Uint16(pcm[i*2:]))) - offset
 		low += alpha * (v - low)
 		lowEnergy += low * low
 		totalEnergy += v * v
@@ -221,8 +247,7 @@ func nativeFrameVoiceFeatures(pcm []byte) (rms, zcr, lowRatio float64) {
 		}
 		previous = v
 	}
-	mean := sum / float64(n)
-	rms = math.Sqrt(math.Max(0, sum2/float64(n)-mean*mean))
+	rms = math.Sqrt(totalEnergy / float64(n))
 	zcr = float64(crossings) / float64(n-1)
 	if totalEnergy > 0 {
 		lowRatio = lowEnergy / totalEnergy
@@ -304,6 +329,10 @@ func (g *nativeActivityGate) updateNoiseFloor(rms float64, speech bool) {
 }
 
 func (g *nativeActivityGate) observe(pcm []byte, phase string) nativeActivityEvent {
+	return g.observeWithWakeCue(pcm, phase, false)
+}
+
+func (g *nativeActivityGate) observeWithWakeCue(pcm []byte, phase string, cueOverlap bool) nativeActivityEvent {
 	if len(g.background) > 0 {
 		// Use the pre-wake noise distribution. A brief peak does not set the
 		// threshold, and live speech cannot be learnt as background mid-turn.
@@ -334,10 +363,20 @@ func (g *nativeActivityGate) observe(pcm []byte, phase string) nativeActivityEve
 	}
 	rms, zcr, lowRatio := nativeFrameVoiceFeatures(pcm)
 	g.lastRMS, g.lastZCR, g.lastLow = rms, zcr, lowRatio
+	if cueOverlap && !g.active && lowRatio >= 0.84 && zcr <= 0.10 {
+		// The original wake sound leaves a low-band, nearly periodic residual
+		// in firmware capture. Keep the samples in pre-roll, but do not use
+		// those frames to open a new turn or calibrate the room noise.
+		g.consecutive = 0
+		return nativeActivityEvent{}
+	}
 	speechThreshold := g.threshold
 	followup := followupGateActive()
 	if followup {
 		speechThreshold = math.Min(speechThreshold, 5.0)
+	}
+	if cueOverlap && !g.active {
+		speechThreshold = math.Max(speechThreshold, math.Max(12, g.noiseFloor*1.55))
 	}
 	speech := g.voiceLikeAt(rms, zcr, lowRatio, speechThreshold)
 	if g.active {
