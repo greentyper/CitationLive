@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	_ "embed"
 	"log"
 	"math/rand"
@@ -166,4 +167,19 @@ func playEndSessionSFX() {
 		return
 	}
 	_ = out.finish()
+}
+
+func playSetupFailureCue() {
+	ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+	defer cancel()
+	pcm := append(publicCueTone(480), publicCueTone(320)...)
+	out, err := openPCMOutputContext(ctx, 24000, 1, 3)
+	if err != nil {
+		return
+	}
+	defer out.close()
+	extendAssistantAudioGuard(350 * time.Millisecond)
+	if out.write(pcm) == nil {
+		_ = out.finish()
+	}
 }

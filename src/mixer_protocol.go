@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -43,11 +44,25 @@ func openMixerOutput() (*mixerOutput, error) {
 }
 
 func openPCMOutput(rate, channels, contentType int) (*mixerOutput, error) {
-	c, e := mixerDial()
+	return openPCMOutputContext(context.Background(), rate, channels, contentType)
+}
+
+func openPCMOutputContext(ctx context.Context, rate, channels, contentType int) (*mixerOutput, error) {
+	c, e := mixerDialContext(ctx)
 	if e != nil {
 		return nil, e
 	}
 	out := &mixerOutput{conn: c, ack: make(chan struct{}, 8), eos: make(chan struct{}, 1), failed: make(chan error, 1), done: make(chan struct{})}
+	if ctx.Done() != nil {
+		go func() {
+			select {
+			case <-ctx.Done():
+				out.close()
+			case <-out.done:
+			}
+		}()
+	}
+	c.SetWriteDeadline(time.Now().Add(time.Second))
 	out.rate, out.frameBytes = int64(rate), channels*2
 	block := rate / 100
 	out.blockBytes = block * out.frameBytes
@@ -69,13 +84,13 @@ func openPCMOutput(rate, channels, contentType int) (*mixerOutput, error) {
 	}
 	params = append(params, pbMessage(4, []byte("default"))...)
 	if e = mixerProto(c, pbMessage(1, params)); e != nil {
-		c.Close()
+		out.close()
 		return nil, e
 	}
 	// The mixer's default output-stream multiplier is very low (about 0.01),
 	// which makes local timer/reminder TTS inaudible. Set this stream to unity.
 	if e = mixerProto(c, pbMessage(4, pbFloat(1, 1.0))); e != nil {
-		c.Close()
+		out.close()
 		return nil, e
 	}
 	go func() {
@@ -148,6 +163,7 @@ func (o *mixerOutput) finish() error {
 		}
 		o.pending = nil
 	}
+	o.conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
 	if e := mixerAudio(o.conn, nil, o.pts); e != nil {
 		return e
 	}
@@ -156,6 +172,8 @@ func (o *mixerOutput) finish() error {
 		return nil
 	case e := <-o.failed:
 		return e
+	case <-o.done:
+		return io.EOF
 	case <-time.After(4 * time.Second):
 		return errors.New("native mixer drain timed out")
 	}
@@ -375,14 +393,23 @@ func sendVolumeLimit(socketPath string, contentType int, multiplier float32) err
 	return mixerProto(c, pbSetVolumeLimit(contentType, clamped))
 }
 func mixerDial() (net.Conn, error) {
+	return mixerDialContext(context.Background())
+}
+
+func mixerDialContext(ctx context.Context) (net.Conn, error) {
 	var lastErr error
+	dialer := net.Dialer{Timeout: 1500 * time.Millisecond}
 	for i := 0; i < 6; i++ {
-		c, err := net.DialTimeout("unix", "\x00/tmp/mixer-service", 1500*time.Millisecond)
+		c, err := dialer.DialContext(ctx, "unix", "\x00/tmp/mixer-service")
 		if err == nil {
 			return c, nil
 		}
 		lastErr = err
-		time.Sleep(500 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
 	}
 	return nil, lastErr
 }

@@ -632,7 +632,7 @@ func (s *session) play(data []byte) error {
 		return s.ctx.Err()
 	}
 	if s.player == nil {
-		player, e := openMixerOutput()
+		player, e := openPCMOutputContext(s.ctx, 24000, 1, 3)
 		if e != nil {
 			return e
 		}
@@ -728,7 +728,7 @@ func (c *controller) waitForIdle(timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
 	for {
 		c.mu.Lock()
-		idle := c.active == nil && c.state == "idle"
+		idle := c.active == nil && c.connectingCancel == nil && c.state == "idle"
 		c.mu.Unlock()
 		if idle {
 			return true
@@ -746,9 +746,8 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}) {
 		nativeHoldStart.Store(false)
 		return
 	}
-	resetVoiceQueryBuffer()
 	c.mu.Lock()
-	if c.active != nil || c.state != "idle" {
+	if c.active != nil || c.connectingCancel != nil || c.state != "idle" {
 		c.mu.Unlock()
 		nativeHoldStart.Store(false)
 		return
@@ -760,6 +759,7 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}) {
 	generation := c.connectingGeneration
 	c.connectingCancel = connectingCancel
 	c.mu.Unlock()
+	resetVoiceQueryBuffer()
 	defer func() {
 		connectingCancel()
 		c.mu.Lock()
@@ -821,10 +821,14 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}) {
 	// Capture is already subscribed, so a continuous wake+command is retained.
 	// Publish our UI only after Google's StopInteraction finished publishing idle.
 	if nativeStopped != nil {
+		stopCtx, stopWaiting := context.WithTimeout(connectingCtx, 450*time.Millisecond)
 		select {
 		case <-nativeStopped:
-			waitNativeWakeCancellation(connectingCtx)
-		case <-connectingCtx.Done():
+			waitNativeWakeCancellation(stopCtx)
+		case <-stopCtx.Done():
+		}
+		stopWaiting()
+		if connectingCtx.Err() != nil {
 			c.setPhase("idle")
 			return
 		}
@@ -856,13 +860,16 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}) {
 	log.Printf("Gemini setup including local preparation: %s", time.Since(setupStarted))
 	if err != nil {
 		c.mu.Lock()
-		c.state = "idle"
-		if connectingCtx.Err() == nil {
+		failed := connectingCtx.Err() == nil
+		if failed {
 			c.lastError = clean(err)
 		}
 		c.mu.Unlock()
 		c.setPhase("idle")
-		log.Println("session setup:", clean(err))
+		if failed {
+			log.Println("session setup:", clean(err))
+			go playSetupFailureCue()
+		}
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
@@ -875,7 +882,6 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}) {
 		c.setPhase("idle")
 		return
 	}
-	c.connectingCancel = nil
 	c.active = s
 	// Keep the already-published listening phase across the cloud handshake.
 	c.stats = M{"voice": geminiLiveVoice(), "server_events": 0, "session_limit_seconds": 900}

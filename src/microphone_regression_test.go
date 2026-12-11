@@ -2,10 +2,60 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
+	"errors"
+	"io"
+	"net"
 	"testing"
 	"time"
 )
+
+func TestMicrophoneWakeUsesWorkerDuringReconnect(t *testing.T) {
+	old := globalCaptureWorker
+	t.Cleanup(func() { globalCaptureWorker = old })
+	w := &persistentCaptureWorker{running: true, ring: NewAudioRingBuffer(400), subscribers: make(map[uint64]chan captureFrame)}
+	globalCaptureWorker = w
+	capture, err := openBufferedNativeCapture()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer capture.close()
+	if capture.worker != w || len(w.subscribers) != 1 {
+		t.Fatal("wake opened a separate capture instead of using the reconnecting worker")
+	}
+}
+
+func TestWakeCannotAcquireControllerDuringPreviousCleanup(t *testing.T) {
+	_, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := controller{state: "idle", connectingCancel: cancel}
+	if !c.busy() || c.waitForIdle(0) {
+		t.Fatal("controller became idle before cleanup finished")
+	}
+}
+
+func TestMixerDrainStopsWhenOutputCloses(t *testing.T) {
+	client, mixer := net.Pipe()
+	defer client.Close()
+	defer mixer.Close()
+	output := &mixerOutput{conn: client, done: make(chan struct{})}
+	result := make(chan error, 1)
+	go func() { result <- output.finish() }()
+	mixer.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := io.ReadFull(mixer, make([]byte, 16)); err != nil {
+		t.Fatal(err)
+	}
+	output.close()
+	select {
+	case err := <-result:
+		if !errors.Is(err, io.EOF) {
+			t.Fatalf("drain after closing output returned %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("mixer drain ignored cancellation")
+	}
+}
 
 func TestMicrophonePreRollAndConnectionBacklogAreContiguous(t *testing.T) {
 	old := globalCaptureWorker

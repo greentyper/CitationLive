@@ -634,20 +634,26 @@ def create_install_backup(adb_serial):
             pass
 
 
-def install_executable_if_changed(adb_serial, source, target):
+def install_asset_if_changed(adb_serial, source, target, mode):
     adb = [str(ADB), '-s', adb_serial]
     digest = file_sha256(source)
     present = deploy_run(adb + ['shell',
-                                f'if [ -x {target} ]; then sha256sum {target}; fi'],
+                                f'if [ -f {target} ]; then sha256sum {target}; stat -c %a {target}; fi'],
                          text=True, errors='replace').stdout
-    if present == f'{digest}  {target}':
+    if present == f'{digest}  {target}\n{mode}':
         return
+    stage = f'{target}.{uuid.uuid4().hex}.new'
     try:
-        deploy_run(adb + ['push', str(source), target + '.new'], capture_output=True)
-        deploy_run(adb + ['shell', f'chmod 755 {target}.new && mv -f {target}.new {target}'])
+        if present.startswith(f'{digest}  {target}\n'):
+            deploy_run(adb + ['shell', f'chmod {mode} {target}'])
+            return
+        deploy_run(adb + ['push', str(source), stage], capture_output=True)
+        deploy_run(adb + ['shell',
+                          f'printf "%s\\n" "{digest}  {stage}" | sha256sum -c - && '
+                          f'chmod {mode} {stage} && mv -f {stage} {target}'])
     except (subprocess.SubprocessError, OSError):
         try:
-            deploy_run(adb + ['shell', f'rm -f {target}.new'], timeout=10)
+            deploy_run(adb + ['shell', f'rm -f {stage}'], timeout=10)
         except (subprocess.SubprocessError, OSError):
             pass
         raise
@@ -853,18 +859,17 @@ def step4_install_gemini_assistant(adb_serial, api_key=None, model="models/gemin
         stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace', timeout=15)
     target_name = 'citationvoice.real' if wrapper_probe.stdout.startswith('#!') else 'citationvoice'
     target = f'/data/opt/citation-gemini/bin/{target_name}'
-    install_executable_if_changed(adb_serial, bin_voice, target)
+    install_asset_if_changed(adb_serial, bin_voice, target, '755')
     if target_name == 'citationvoice.real':
         deploy_run([str(ADB), '-s', adb_serial, 'shell', 'chmod 755 /data/opt/citation-gemini/bin/citationvoice'], capture_output=True)
 
     cap_bin = DIST_DIR / 'iot_audio_capture48k'
     if cap_bin.is_file():
-        deploy_run([str(ADB), '-s', adb_serial, 'push', str(cap_bin), '/data/opt/citation-gemini/bin/iot_audio_capture48k'], capture_output=True)
-        deploy_run([str(ADB), '-s', adb_serial, 'shell', 'chmod 755 /data/opt/citation-gemini/bin/iot_audio_capture48k'], capture_output=True)
+        install_asset_if_changed(adb_serial, cap_bin, '/data/opt/citation-gemini/bin/iot_audio_capture48k', '755')
 
     hot_so = DIST_DIR / 'libassistant.hotword-observe-v3.so'
     if hot_so.is_file():
-        deploy_run([str(ADB), '-s', adb_serial, 'push', str(hot_so), '/data/opt/citation-gemini/bin/libassistant.hotword-observe-v3.so'], capture_output=True)
+        install_asset_if_changed(adb_serial, hot_so, '/data/opt/citation-gemini/bin/libassistant.hotword-observe-v3.so', '644')
 
     runtime_dir = ROOT / 'runtime'
     for sh in ['supervise.sh', 'auto_update.sh', 'ensure_native_capture.sh', 'ensure_early_hotword.sh',
@@ -885,8 +890,8 @@ def step4_install_gemini_assistant(adb_serial, api_key=None, model="models/gemin
     if sc_dir.is_dir():
         remote = '/data/opt/citation-gemini/spotify-connect'
         deploy_run([str(ADB), '-s', adb_serial, 'shell', f'mkdir -p {remote} && chmod 700 {remote}'], capture_output=True)
-        for name in ('client.tar.gz', 'config.yml'):
-            deploy_run([str(ADB), '-s', adb_serial, 'push', str(sc_dir / name), f'{remote}/{name}'], capture_output=True)
+        install_asset_if_changed(adb_serial, sc_dir / 'client.tar.gz', f'{remote}/client.tar.gz', '600')
+        install_asset_if_changed(adb_serial, sc_dir / 'config.yml', f'{remote}/config.yml', '600')
         log("Нативный сервис Spotify Connect (go-librespot) установлен.", 'OK')
 
     hook_file = runtime_dir / 'alsa_looper.sh'

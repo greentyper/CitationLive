@@ -6,6 +6,7 @@ exec 200>&-
 # Serialize them so two capture processes never compete for the microphone.
 exec 201>"/tmp/citation-native-capture.lock"
 flock -n 201 || exit 1
+restart=${1:-}
 app=/data/opt/citation-gemini
 wanted="--alsa-input-device=mics_gva"
 delay="--voice-call-aec-delay-params=96:48"
@@ -38,7 +39,7 @@ for capture_pid in $(pidof iot_audio_capture iot_audio_capture48k 2>/dev/null); 
     case "$capture_exe" in /chrome/bin/iot_audio_capture|"$capture_binary") ;; *) continue ;; esac
     # Run as uid 1000 (chrome) so ALSA dsnoop SysV sem/shm (key 8421..8427, perms 0600)
     # remain accessible to cast_assistant/cast_shell (also uid 1000) for hotword detection.
-    if [ "$capture_exe" = "$capture_binary" ] &&
+    if [ "$restart" != --restart ] && [ "$capture_exe" = "$capture_binary" ] &&
        grep -qE '^Uid:[[:space:]]*1000([[:space:]]|$)' /proc/$capture_pid/status 2>/dev/null &&
        tr '\000' '\n' </proc/$capture_pid/cmdline 2>/dev/null | grep -Fxq -- "$wanted" &&
        tr '\000' '\n' </proc/$capture_pid/cmdline 2>/dev/null | grep -Fxq -- "$delay" &&

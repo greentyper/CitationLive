@@ -63,10 +63,22 @@ capture_monitor=
 monitor_native_capture() {
     monitor_daemon=$1
     monitor_sleep=
+    stalled_checks=0
     trap 'if [ -n "$monitor_sleep" ]; then kill "$monitor_sleep" 2>/dev/null || true; fi; exit 0' TERM INT
     while kill -0 "$monitor_daemon" 2>/dev/null; do
         if grep -q '"microphone_backend"[[:space:]]*:[[:space:]]*"native_capture_service"' "$app/config.json"; then
             /bin/sh "$bin_dir/ensure_native_capture.sh" || echo "Native capture restart failed; retrying"
+            if status=$(curl -fsS --max-time 1 http://127.0.0.1:8766/status) &&
+               printf '%s\n' "$status" | grep -Eq '"capture_health":\{[^{}]*"running":false'; then
+                stalled_checks=$((stalled_checks + 1))
+                if [ "$stalled_checks" -ge 3 ]; then
+                    echo "Native capture stopped delivering fresh frames; restarting capture"
+                    /bin/sh "$bin_dir/ensure_native_capture.sh" --restart || echo "Native capture restart failed; retrying"
+                    stalled_checks=0
+                fi
+            else
+                stalled_checks=0
+            fi
             if [ -f /tmp/citation-native-capture.log ]; then
                 capture_log_size=$(wc -c </tmp/citation-native-capture.log)
                 if [ "$capture_log_size" -gt 262144 ]; then

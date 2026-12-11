@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/exec"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -181,7 +180,7 @@ type persistentCaptureWorker struct {
 	ring        *AudioRingBuffer
 	subscribers map[uint64]chan captureFrame
 	nextSubID   uint64
-	cmd         *exec.Cmd
+	source      *nativeCapture
 	running     bool
 	connected   bool
 	stopChan    chan struct{}
@@ -197,18 +196,6 @@ func (w *persistentCaptureWorker) isRunning() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.running
-}
-
-func (w *persistentCaptureWorker) isConnected() bool {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.running && w.connected
-}
-
-func (w *persistentCaptureWorker) setConnected(connected bool) {
-	w.mu.Lock()
-	w.connected = connected
-	w.mu.Unlock()
 }
 
 func (w *persistentCaptureWorker) subscribe(preRollChunks int) (*nativeCapture, error) {
@@ -275,15 +262,23 @@ func (w *persistentCaptureWorker) unsubscribe(subID uint64) {
 
 // startPersistentCapture initiates continuous background capture without process respawning.
 func startPersistentCapture() error {
-	globalCaptureWorker.mu.Lock()
-	defer globalCaptureWorker.mu.Unlock()
-	if globalCaptureWorker.running {
+	w := globalCaptureWorker
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.running {
 		return nil
 	}
-	globalCaptureWorker.running = true
-	globalCaptureWorker.stopChan = make(chan struct{})
-	globalCaptureWorker.stoppedChan = make(chan struct{})
-	go globalCaptureWorker.run()
+	if w.stoppedChan != nil {
+		select {
+		case <-w.stoppedChan:
+		default:
+			return errors.New("microphone worker is stopping")
+		}
+	}
+	w.running = true
+	w.stopChan = make(chan struct{})
+	w.stoppedChan = make(chan struct{})
+	go w.run(w.stopChan, w.stoppedChan)
 	return nil
 }
 
@@ -298,11 +293,11 @@ func stopPersistentCapture() {
 	globalCaptureWorker.connected = false
 	close(globalCaptureWorker.stopChan)
 	stopped := globalCaptureWorker.stoppedChan
-	cmd := globalCaptureWorker.cmd
+	source := globalCaptureWorker.source
 	globalCaptureWorker.mu.Unlock()
 
-	if cmd != nil && cmd.Process != nil {
-		_ = cmd.Process.Signal(syscall.SIGTERM)
+	if source != nil {
+		source.close()
 	}
 	select {
 	case <-stopped:
@@ -310,21 +305,20 @@ func stopPersistentCapture() {
 	}
 }
 
-func (w *persistentCaptureWorker) run() {
-	defer close(w.stoppedChan)
+func (w *persistentCaptureWorker) run(stop <-chan struct{}, stopped chan<- struct{}) {
+	defer close(stopped)
 	for {
 		select {
-		case <-w.stopChan:
+		case <-stop:
 			return
 		default:
 		}
 
 		c, err := openNativeCapture()
 		if err != nil {
-			w.setConnected(false)
 			log.Println("persistent capture spawn error:", clean(err))
 			select {
-			case <-w.stopChan:
+			case <-stop:
 				return
 			case <-time.After(500 * time.Millisecond):
 				continue
@@ -332,42 +326,49 @@ func (w *persistentCaptureWorker) run() {
 		}
 
 		w.mu.Lock()
-		w.cmd = c.cmd
+		if !w.running {
+			w.mu.Unlock()
+			c.close()
+			return
+		}
+		w.source = c
 		w.mu.Unlock()
 
+	capture:
 		for {
 			select {
-			case <-w.stopChan:
-				c.close()
-				return
+			case <-stop:
+				break capture
 			default:
 			}
-
 			data, ts, err := c.readDirect()
 			if err != nil {
-				w.setConnected(false)
-				log.Println("persistent capture read error, restarting:", clean(err))
-				c.close()
+				if w.isRunning() {
+					log.Println("persistent capture read error, restarting:", clean(err))
+				}
 				break
 			}
-			w.setConnected(true)
-
-			// Atomic snapshot + subscriber registration uses this same lock.
-			// A frame must appear in either pre-roll or live delivery, not both.
+			// Keep snapshot and live delivery under the same lock.
 			w.mu.Lock()
+			w.connected = w.running
 			w.ring.WriteFrame(data, ts)
 			for _, sub := range w.subscribers {
 				select {
 				case sub <- captureFrame{data: data, timestamp: ts}:
 				default:
-					// Slow consumer drop to avoid blocking capture pipeline
+					// A stalled subscriber must not block capture.
 				}
 			}
 			w.mu.Unlock()
 		}
-
+		w.mu.Lock()
+		w.source = nil
+		w.connected = false
+		w.ring.FlushPreWake()
+		w.mu.Unlock()
+		c.close()
 		select {
-		case <-w.stopChan:
+		case <-stop:
 			return
 		case <-time.After(100 * time.Millisecond):
 		}
@@ -431,7 +432,7 @@ func openSessionWithPreRoll(ring *AudioRingBuffer) (chan []byte, error) {
 }
 
 func openBufferedNativeCapture() (*nativeCapture, error) {
-	if globalCaptureWorker.isConnected() {
+	if globalCaptureWorker.isRunning() {
 		// Gemini Live setup can take ~2 s after the hotword. Keep enough
 		// pre-roll to cover the command spoken during that gap, not just the
 		// wake word. The ring is 4 s; upload the last 2.5 s.
@@ -519,27 +520,29 @@ func (c *nativeCapture) readDirect() ([]byte, int64, error) {
 }
 
 func (c *nativeCapture) close() {
-	if c.bufferStop != nil {
-		c.stopOnce.Do(func() { close(c.bufferStop) })
-	}
-	if c.isSub {
-		if c.worker != nil {
-			c.worker.unsubscribe(c.subID)
-		} else {
-			globalCaptureWorker.unsubscribe(c.subID)
+	c.stopOnce.Do(func() {
+		if c.bufferStop != nil {
+			close(c.bufferStop)
 		}
-		return
-	}
-	if c.serviceConn != nil {
-		c.serviceConn.Close()
-	}
-	if c.cmd != nil && c.cmd.Process != nil {
-		c.cmd.Process.Signal(syscall.SIGTERM)
-		c.cmd.Wait()
-	}
-	if c.output != nil {
-		c.output.Close()
-	}
+		if c.isSub {
+			if c.worker != nil {
+				c.worker.unsubscribe(c.subID)
+			} else {
+				globalCaptureWorker.unsubscribe(c.subID)
+			}
+			return
+		}
+		if c.serviceConn != nil {
+			c.serviceConn.Close()
+		}
+		if c.output != nil {
+			c.output.Close()
+		}
+		if c.cmd != nil && c.cmd.Process != nil {
+			c.cmd.Process.Kill()
+			c.cmd.Wait()
+		}
+	})
 }
 func echoProbe(path string) error {
 	processor, e := openAecPipeline()

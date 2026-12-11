@@ -34,9 +34,9 @@ func nativePhaseProperties(phase string) M {
 }
 
 func waitNativeWakeCancellation(ctx context.Context) {
-	until := time.Now().Add(time.Second)
+	until, _ := ctx.Deadline()
 	for time.Now().Before(until) && ctx.Err() == nil {
-		state, e := wampCallTimeout(300*time.Millisecond, "com.harman.stateGet", M{})
+		state, e := wampCallTimeout(min(300*time.Millisecond, time.Until(until)), "com.harman.stateGet", M{})
 		if e == nil && len(state) >= 5 {
 			if groups, ok := state[4].(map[string]any); ok {
 				if voice, ok := groups["voice"].(map[string]any); ok && voice["state"] != "assistant-listening" {
@@ -157,7 +157,7 @@ func nativeInputButton(event []any) string {
 func (c *controller) busy() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.active != nil || c.state != "idle"
+	return c.active != nil || c.connectingCancel != nil || c.state != "idle"
 }
 
 func (c *controller) isListeningOrConnecting() bool {
