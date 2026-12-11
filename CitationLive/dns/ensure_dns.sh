@@ -30,19 +30,21 @@ valid_servers() {
 }
 
 save_orig() {
-    [ -f "$ORIG" ] || cp "$RUN" "$ORIG" 2>/dev/null || true
+    if [ -f "$RUN" ] && ! grep -q '^# CitationLive DNS' "$RUN"; then
+        cp "$RUN" "$ORIG" 2>/dev/null || return 1
+    fi
 }
 
 restore_orig() {
     [ -f "$ORIG" ] || return 0
-    if ! cmp -s "$ORIG" "$RUN" 2>/dev/null; then
+    if grep -q '^# CitationLive DNS' "$RUN" && ! cmp -s "$ORIG" "$RUN" 2>/dev/null; then
         cp "$ORIG" "$RUN" 2>/dev/null || true
         log "restored original resolv.conf"
     fi
 }
 
 apply_dns() {
-    save_orig
+    save_orig || return 1
     tmp="/tmp/resolv.conf.citation.$$"
     {
         echo "# CitationLive DNS ($MODE)"

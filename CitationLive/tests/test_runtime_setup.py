@@ -13,6 +13,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import citation_tool as installer
+import citation_net as network
 
 
 def completed(stdout="", code=0):
@@ -168,6 +169,25 @@ class InstallBackupTests(unittest.TestCase):
                     self.assertEqual(installer.create_install_backup("speaker"), valid)
                 self.assertIn(f"rm -f {remote[0]}/install.tar.gz", adb.call_args.args[0][-1])
                 self.assertEqual([path.read_bytes() for path in root.iterdir()], [archive] if valid else [])
+
+
+class NetworkSetupTests(unittest.TestCase):
+    def test_auto_restores_dns_and_proxy_when_live_setup_fails(self):
+        preset = {"example": {"label": "Example", "servers": ["192.0.2.1"]}}
+        with (
+            patch.object(network, "PRESETS", preset),
+            patch.object(network, "live_ok", return_value=(False, "region denied")),
+            patch.object(network, "probe", return_value={"rest": "200", "ws": "", "rest_ip": "", "ws_ip": ""}),
+            patch.object(network, "adb_run", return_value=completed()) as adb,
+            patch.object(network, "apply") as apply,
+            patch.object(network, "restart") as restart,
+        ):
+            self.assertFalse(network.configure_automatically("adb", "192.0.2.2", None, False))
+        apply.assert_called_once_with("adb", "192.0.2.2", "custom", ["192.0.2.1"], "Example", None, no_restart=True)
+        restart.assert_not_called()
+        commands = [call.args[2][-1] for call in adb.call_args_list]
+        for path in (network.DNS_CONF, network.PROXY_CONF, "/run/resolv.conf"):
+            self.assertTrue(any(f"; else rm -f {path}; fi" in command for command in commands))
 
 
 class AutoUpdateReadinessTests(unittest.TestCase):

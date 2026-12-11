@@ -22,12 +22,13 @@ from __future__ import annotations
 
 import ipaddress
 import argparse
+import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
-import time
+import uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -256,6 +257,8 @@ def probe(adb: str, ip: str, servers: list[str] | None = None) -> dict:
     p = adb_run(adb, ip, ["shell", f"sh {PROBE_REMOTE} {mode} '{arg}'"],
                 timeout=60)
     out = p.stdout
+    if p.returncode != 0:
+        raise RuntimeError(out.strip() or p.stderr.strip() or 'DNS probe failed on the speaker')
     rest_code, rest_ip = parse_code(after(out, "REST:"))
     ws_code, ws_ip = parse_code(after(out, "WS:"))
     return {"out": out, "rest": rest_code, "rest_ip": rest_ip,
@@ -280,7 +283,11 @@ def live_ok(adb: str, ip: str, timeout: int = 45) -> tuple[bool, str]:
     """Confirm the real Gemini Live setup, not only the REST catalog."""
     p = adb_run(adb, ip, ["shell", f"{VOICE_REMOTE} check"], timeout=timeout)
     out = (p.stdout + p.stderr).strip()
-    return '"live_setup":true' in out, out
+    try:
+        result = json.loads(p.stdout.strip().rsplit('\n', 1)[-1])
+    except ValueError:
+        return False, out
+    return p.returncode == 0 and isinstance(result, dict) and result.get('live_setup') is True, out
 
 
 def write_dns_conf(adb: str, ip: str, mode: str, servers: list[str],
@@ -305,13 +312,11 @@ def install_runtime(adb: str, ip: str) -> None:
 
 def restart(adb: str, ip: str) -> None:
     adb_run(adb, ip, ["shell",
-                      "systemctl restart citation-gemini 2>/dev/null || "
-                      "pkill -f citationvoice 2>/dev/null || true"], timeout=30)
-    time.sleep(2)
-    p = adb_run(adb, ip, ["shell",
-                          "pidof citationvoice.real || pidof citationvoice"],
-                timeout=15)
-    print(f"[*] citationvoice PID: {p.stdout.strip() or 'не запущен'}", flush=True)
+                      'if systemctl is-active --quiet citation-gemini.service; then '
+                      'systemctl --no-block restart citation-gemini.service; else '
+                      f'/usr/bin/systemd-run --no-block --unit=citation-gemini /bin/sh {BIN}/supervise.sh; fi'],
+            timeout=15, check=True)
+    print("[*] Перезапуск CitationLive запрошен.", flush=True)
 
 
 def apply(adb: str, ip: str, mode: str, servers: list[str], label: str,
@@ -325,8 +330,6 @@ def apply(adb: str, ip: str, mode: str, servers: list[str], label: str,
         push_text(adb, ip, PROXY_CONF,
                   f"PROXY_URL={proxy}\nNO_PROXY=localhost,127.0.0.1,192.168.0.0/16\n",
                   0o600)
-    else:
-        adb_run(adb, ip, ["shell", f"rm -f {PROXY_CONF}"], timeout=15)
     p = adb_run(adb, ip, ["shell", f"sh {ENSURE_REMOTE}"], timeout=40)
     if p.returncode != 0:
         raise RuntimeError("DNS was not applied; check state/dns.log")
@@ -411,6 +414,48 @@ def interactive(adb: str, ip: str, setup: bool = False) -> None:
     apply(adb, ip, "custom", servers, label, proxy, no_restart=False)
 
 
+def configure_automatically(adb: str, ip: str, proxy: str | None, no_restart: bool) -> bool:
+    if proxy is None and live_ok(adb, ip)[0]:
+        print("[+] Текущее подключение Gemini Live подтверждено.", flush=True)
+        return True
+
+    snapshot = f'/tmp/citation-network-{uuid.uuid4().hex}'
+    files = {'dns': DNS_CONF, 'proxy': PROXY_CONF, 'resolver': '/run/resolv.conf'}
+
+    def shell(command: str) -> None:
+        adb_run(adb, ip, ['shell', command], timeout=30, check=True)
+
+    shell(f'umask 077; mkdir {snapshot}')
+    restore = False
+    try:
+        for name, path in files.items():
+            shell(f'if test -f {path}; then cp -p {path} {snapshot}/{name}; fi')
+        restore = True
+        candidates = []
+        if proxy is not None:
+            candidates.append(('system', [], 'system'))
+        for preset in PRESETS.values():
+            if show_probe(preset['label'], probe(adb, ip, preset['servers'])):
+                candidates.append(('custom', preset['servers'], preset['label']))
+        for mode, servers, label in candidates:
+            apply(adb, ip, mode, servers, label, proxy, no_restart=True)
+            if not live_ok(adb, ip)[0]:
+                continue
+            if not no_restart:
+                restart(adb, ip)
+            restore = False
+            print(f'[+] Gemini Live подтверждён через {label}.', flush=True)
+            return True
+        return False
+    finally:
+        if restore:
+            for name, path in files.items():
+                shell(f'if test -f {snapshot}/{name}; then cp -p {snapshot}/{name} {path}; '
+                      f'else rm -f {path}; fi')
+            shell(f'if test -f {DNS_CONF}; then /bin/sh {ENSURE_REMOTE}; fi')
+        shell('rm -f ' + ' '.join(f'{snapshot}/{name}' for name in files) + f' && rmdir {snapshot}')
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="CitationLive DNS / proxy setup")
     ap.add_argument("--ip", required=True, help="IP колонки")
@@ -478,32 +523,9 @@ def main() -> None:
         return
 
     if args.auto:
-        base = probe(adb, args.ip)
-        if show_probe("system DNS", base):
-            ok, _ = live_ok(adb, args.ip)
-            if ok:
-                print("[+] Системный DNS уже работает; менять не нужно.", flush=True)
-                return
-            print("[!] Системный DNS даёт REST 200, но Gemini Live не подтвердился; "
-                  "проверяю пресеты.", flush=True)
-        for name, preset in PRESETS.items():
-            result = probe(adb, args.ip, preset["servers"])
-            if not show_probe(preset["label"], result):
-                continue
-            apply(adb, args.ip, "custom", preset["servers"],
-                  preset["label"], args.proxy, args.no_restart)
-            ok, out = live_ok(adb, args.ip)
-            if not ok:
-                time.sleep(2)
-                ok, out = live_ok(adb, args.ip)
-            if ok:
-                print(f"[+] Gemini Live подтверждён через {preset['label']}: "
-                      f"{' '.join(preset['servers'])}", flush=True)
-                return
-            print(f"[!] {preset['label']}: REST отвечает, но Gemini Live не подтвердился; "
-                  f"пробую следующий DNS.", flush=True)
-        apply(adb, args.ip, "system", [], "system", None, args.no_restart)
-        sys.exit("Ни один DNS-пресет не подтвердил Gemini Live; вернул системный DNS.")
+        if not configure_automatically(adb, args.ip, args.proxy, args.no_restart):
+            sys.exit("Gemini Live недоступен через проверенные варианты. Исходные DNS и прокси восстановлены.")
+        return
 
     interactive(adb, args.ip)
 
