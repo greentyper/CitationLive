@@ -408,14 +408,7 @@ func (m *timerScheduler) deliver(event timerEvent) {
 		return
 	}
 	if event.Kind == "alarm" {
-		// The first cue is played here; startAlarmLoop repeats it after each
-		// interval until the alarm is stopped, snoozed or times out.
-		m.applyAlarmVolume()
-		m.playCue()
-		if timerAnnounce != nil {
-			announceTimer(text)
-		}
-		m.startAlarmLoop(event)
+		m.startAlarmLoop(event, text)
 		return
 	}
 
@@ -463,19 +456,19 @@ func timerAnnouncement(event timerEvent) string {
 	return label
 }
 
-func (m *timerScheduler) startAlarmLoop(event timerEvent) {
-	stop := make(chan struct{})
-	m.mu.Lock()
-	// A cancel/stop/snooze may have arrived while the first cue was playing.
-	// Only ring while the alarm is still active.
-	active := false
+func (m *timerScheduler) alarmActiveLocked(id string) bool {
 	for _, alarm := range m.alarms {
-		if alarm.ID == event.ID && alarm.Active {
-			active = true
-			break
+		if alarm.ID == id {
+			return alarm.Active && !m.stopped
 		}
 	}
-	if !active || m.stopped {
+	return false
+}
+
+func (m *timerScheduler) startAlarmLoop(event timerEvent, text string) {
+	stop := make(chan struct{})
+	m.mu.Lock()
+	if !m.alarmActiveLocked(event.ID) {
 		m.mu.Unlock()
 		return
 	}
@@ -485,6 +478,23 @@ func (m *timerScheduler) startAlarmLoop(event timerEvent) {
 	m.alarmStops[event.ID] = stop
 	interval, timeout := m.alarmEvery, m.alarmFor
 	m.mu.Unlock()
+
+	// Register before touching the mixer so a stop during the first cue
+	// also cancels the announcement and subsequent repetitions.
+	stillRinging := func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.alarmStops[event.ID] == stop && m.alarmActiveLocked(event.ID)
+	}
+	m.applyAlarmVolume(event.ID)
+	if !stillRinging() {
+		return
+	}
+	m.playCue()
+	if !stillRinging() {
+		return
+	}
+	announceTimer(text)
 
 	go func() {
 		deadline := time.Now().Add(timeout)
@@ -498,6 +508,9 @@ func (m *timerScheduler) startAlarmLoop(event timerEvent) {
 			}
 			if !time.Now().Before(deadline) {
 				m.alarmTimedOut(event.ID, stop)
+				return
+			}
+			if !stillRinging() {
 				return
 			}
 			m.playCue()
@@ -519,7 +532,7 @@ func (m *timerScheduler) stopAlarmLoop(id string) {
 func (m *timerScheduler) alarmTimedOut(id string, stop chan struct{}) {
 	m.mu.Lock()
 	current, ok := m.alarmStops[id]
-	if !ok || current != stop {
+	if !ok || current != stop || !m.alarmActiveLocked(id) {
 		m.mu.Unlock()
 		return
 	}
@@ -1092,10 +1105,6 @@ func (m *timerScheduler) toolListAlarms() M {
 	now := m.now()
 	m.mu.Lock()
 	alarms := append([]alarmEntry(nil), m.alarms...)
-	active := make(map[string]bool, len(m.alarmStops))
-	for id := range m.alarmStops {
-		active[id] = true
-	}
 	m.mu.Unlock()
 
 	items := make([]M, 0, len(alarms))
@@ -1104,7 +1113,7 @@ func (m *timerScheduler) toolListAlarms() M {
 			"id": alarm.ID, "label": alarm.Label,
 			"time":        formatClock(alarm.Hour, alarm.Minute),
 			"repeat_days": weekdayNames(alarm.RepeatDays),
-			"active":      active[alarm.ID],
+			"active":      alarm.Active,
 		}
 		if alarm.Next > 0 {
 			item["next_at"] = time.Unix(0, alarm.Next).Format(time.RFC3339)
@@ -1159,6 +1168,10 @@ func (m *timerScheduler) toolStopAlarm(args M) M {
 	if err != nil {
 		m.mu.Unlock()
 		return timerError(err)
+	}
+	if !m.alarms[index].Active {
+		m.mu.Unlock()
+		return timerError(errors.New("alarm is not ringing"))
 	}
 	alarm := m.alarms[index]
 	id := alarm.ID
@@ -2084,13 +2097,13 @@ func pauseMediaForSleep() {
 	_, _ = wampCall("com.harman.gva.pause")
 }
 
-func (m *timerScheduler) applyAlarmVolume() {
+func (m *timerScheduler) applyAlarmVolume(id string) {
 	m.alarmVolumeMu.Lock()
 	defer m.alarmVolumeMu.Unlock()
 
 	m.mu.Lock()
 	level := m.alarmVolume
-	skip := m.stopped || m.alarmVolumeActive
+	skip := m.alarmVolumeActive || !m.alarmActiveLocked(id)
 	m.mu.Unlock()
 	if level <= 0 || skip || m.getVolume == nil || m.setVolume == nil {
 		return
@@ -2462,7 +2475,11 @@ func findTimerIndexLocked(timers []timerEntry, args M) (int, error) {
 		}
 		return -1, fmt.Errorf("timer %q not found", id)
 	}
-	if index, ok := intArg(args, "index"); ok {
+	if args["index"] != nil {
+		index, ok := intArg(args, "index")
+		if !ok {
+			return -1, errors.New("index must be an integer")
+		}
 		if index < 1 || index > len(timers) {
 			return -1, fmt.Errorf("timer index %d is out of range", index)
 		}
@@ -2483,18 +2500,29 @@ func findAlarmIndexLocked(alarms []alarmEntry, args M, lastAlarmID string) (int,
 		}
 		return -1, fmt.Errorf("alarm %q not found", id)
 	}
-	if index, ok := intArg(args, "index"); ok {
+	if args["index"] != nil {
+		index, ok := intArg(args, "index")
+		if !ok {
+			return -1, errors.New("index must be an integer")
+		}
 		if index < 1 || index > len(alarms) {
 			return -1, fmt.Errorf("alarm index %d is out of range", index)
 		}
 		return index - 1, nil
 	}
-	if lastAlarmID != "" {
-		for index := range alarms {
-			if alarms[index].ID == lastAlarmID {
+	// The last alarm can be a repeating alarm which has already stopped.
+	// Only use it to disambiguate alarms that are currently ringing.
+	ringing := -1
+	for index, alarm := range alarms {
+		if alarm.Active {
+			if alarm.ID == lastAlarmID {
 				return index, nil
 			}
+			ringing = index
 		}
+	}
+	if ringing >= 0 {
+		return ringing, nil
 	}
 	if len(alarms) == 1 {
 		return 0, nil
@@ -2511,7 +2539,11 @@ func findReminderIndexLocked(reminders []reminderRecord, args M) (int, error) {
 		}
 		return -1, fmt.Errorf("reminder %q not found", id)
 	}
-	if index, ok := intArg(args, "index"); ok {
+	if args["index"] != nil {
+		index, ok := intArg(args, "index")
+		if !ok {
+			return -1, errors.New("index must be an integer")
+		}
 		visible := make([]int, 0, len(reminders))
 		for i := range reminders {
 			if !reminders[i].Deleted {

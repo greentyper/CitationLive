@@ -112,7 +112,7 @@ func TestAlarmVolumeRestoredAfterLastAlarmIncludingMute(t *testing.T) {
 		return nil
 	}
 	scheduler.alarms = []alarmEntry{{ID: "a1", Active: true}, {ID: "a2", Active: true}}
-	scheduler.applyAlarmVolume()
+	scheduler.applyAlarmVolume("a1")
 	scheduler.alarms[0].Active = false
 	scheduler.restoreAlarmVolume()
 	if !scheduler.alarmVolumeActive || !slices.Equal(levels, []int{24}) {
@@ -178,4 +178,89 @@ func TestOneShotAlarmKeepsDeadlineAcrossRestart(t *testing.T) {
 			t.Fatalf("stop alarm: %v", stopped)
 		}
 	})
+}
+
+func TestStopAlarmOnlyTargetsRingingAlarms(t *testing.T) {
+	s := newTimerScheduler(filepath.Join(t.TempDir(), "timers.json"), nil)
+	future := alarmEntry{ID: "future", Next: time.Now().Add(time.Hour).UnixNano()}
+	s.alarms = []alarmEntry{future}
+	if got := s.toolStopAlarm(M{}); got["ok"] == true || len(s.alarms) != 1 {
+		t.Fatalf("stop deleted a future alarm: %v", got)
+	}
+	s.lastAlarmID = future.ID
+	s.alarms = append(s.alarms, alarmEntry{ID: "ringing", Active: true})
+	if got := s.toolStopAlarm(M{"index": 1}); got["ok"] == true {
+		t.Fatalf("stopped inactive alarm by index: %v", got)
+	}
+	if got := s.toolStopAlarm(M{}); got["id"] != "ringing" || len(s.alarms) != 1 || s.alarms[0].ID != future.ID {
+		t.Fatalf("failed to stop remaining active alarm: %v", got)
+	}
+}
+
+func TestCancelledAlarmCannotStartCueOrOverrideVolume(t *testing.T) {
+	s := newTimerScheduler(filepath.Join(t.TempDir(), "timers.json"), nil)
+	now := time.Now()
+	s.alarms = []alarmEntry{{ID: "a1", Next: now.UnixNano()}}
+	s.alarmVolume = 50
+	s.getVolume = func() (int, error) { return 1, nil }
+	s.setVolume = func(int) error { t.Error("cancelled alarm changed volume"); return nil }
+	s.playCue = func() { t.Error("cancelled alarm played a cue") }
+	event := s.collectDue(now)[0]
+	if items := s.toolListAlarms()["alarms"].([]M); items[0]["active"] != true {
+		t.Error("alarm reported inactive while first cue pending")
+	}
+	s.toolCancelAlarm(M{"id": "a1"})
+	s.deliver(event)
+	if s.alarmVolumeActive {
+		t.Error("volume override leaked")
+	}
+}
+
+func TestStopDuringFirstCueSuppressesAnnouncement(t *testing.T) {
+	s := newTimerScheduler(filepath.Join(t.TempDir(), "timers.json"), nil)
+	s.alarms = []alarmEntry{{ID: "a1", Active: true}}
+	old := timerAnnounce
+	t.Cleanup(func() { timerAnnounce = old })
+	timerAnnounce = func(string) { t.Error("announced a stopped alarm") }
+	s.playCue = func() { s.toolStopAlarm(M{}) }
+	s.deliver(timerEvent{ID: "a1", Kind: "alarm"})
+	if len(s.alarmStops) != 0 {
+		t.Fatal("stopped alarm restarted")
+	}
+}
+
+func TestAlarmTimeoutDoesNotRemoveSnoozedAlarm(t *testing.T) {
+	s := newTimerScheduler(filepath.Join(t.TempDir(), "timers.json"), nil)
+	// Snooze has updated the alarm but has not yet closed the ring loop.
+	stop := make(chan struct{})
+	s.alarmStops["a1"] = stop
+	s.alarms = []alarmEntry{{ID: "a1", SnoozeUntil: time.Now().Add(time.Minute).UnixNano()}}
+	s.alarmTimedOut("a1", stop)
+	if len(s.alarms) != 1 || s.alarms[0].SnoozeUntil == 0 {
+		t.Fatal("late timeout removed snoozed alarm")
+	}
+}
+
+func TestInvalidIndexDoesNotSelectOnlyItem(t *testing.T) {
+	args := M{"index": "invalid"}
+	if _, err := findAlarmIndexLocked([]alarmEntry{{ID: "a1"}}, args, "a1"); err == nil {
+		t.Error("selected alarm despite invalid index")
+	}
+	if _, err := findTimerIndexLocked([]timerEntry{{ID: "t1"}}, args); err == nil {
+		t.Error("selected timer despite invalid index")
+	}
+	if _, err := findReminderIndexLocked([]reminderRecord{{Reminder: Reminder{ID: "r1"}}}, args); err == nil {
+		t.Error("selected reminder despite invalid index")
+	}
+}
+
+func TestInactiveLastAlarmDoesNotResolveAmbiguousRequest(t *testing.T) {
+	alarms := []alarmEntry{{ID: "a1"}, {ID: "a2"}}
+	if _, err := findAlarmIndexLocked(alarms, M{}, "a1"); err == nil {
+		t.Error("selected stale last alarm")
+	}
+	alarms[1].Active = true
+	if index, err := findAlarmIndexLocked(alarms, M{}, "a1"); err != nil || index != 1 {
+		t.Error("did not select the ringing alarm")
+	}
 }
