@@ -13,6 +13,13 @@ func microphoneGain() float64 {
 	return 1
 }
 
+// Reduce immediately on loud transients, including the first sample
+// after a quiet frame. Leave 3 dB of headroom for downstream processing.
+func limitedMicGain(previous, target float64, peak int) (float64, float64) {
+	limit := 23170 / math.Max(1, float64(peak))
+	return math.Min(previous, limit), math.Min(target, limit)
+}
+
 func gainPCM16(data []byte, gain float64) (peak, clipped int) {
 	return gainPCM16Ramp(data, gain, gain)
 }

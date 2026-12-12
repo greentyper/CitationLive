@@ -646,3 +646,68 @@ func TestMicrophoneEchoRevokesPartialTranscript(t *testing.T) {
 		t.Fatal("stale echo playback reached the real request")
 	}
 }
+
+func TestMicrophoneSlowConsumerKeepsNewestAudio(t *testing.T) {
+	slow, live := make(chan captureFrame, 2), make(chan captureFrame, 4)
+	w := &persistentCaptureWorker{running: true, ring: NewAudioRingBuffer(4), subscribers: map[uint64]chan captureFrame{1: slow, 2: live}}
+	for i := int64(1); i <= 4; i++ {
+		w.publish(voiceFixture(20), i*10000)
+	}
+	if w.droppedFrames != 2 || len(live) != 4 || len(slow) != 2 || (<-slow).timestamp != 30000 || (<-slow).timestamp != 40000 {
+		t.Fatal("stalled reader retained stale audio instead of the newest two frames")
+	}
+}
+
+func TestMicrophoneNoDuplicateOrReplayedAudio(t *testing.T) {
+	sub := make(chan captureFrame, 8)
+	w := &persistentCaptureWorker{running: true, ring: NewAudioRingBuffer(8), subscribers: map[uint64]chan captureFrame{1: sub}}
+	for _, ts := range []int64{1000000, 1010000, 1010000, 1000000, math.MaxInt64, 1020000} {
+		w.publish(voiceFixture(20), ts)
+	}
+	if len(sub) != 3 || w.ring.count != 3 || w.lastFrameUs != 1020000 {
+		t.Fatal("duplicate or backwards capture data entered live audio and history")
+	}
+	w.publish(voiceFixture(20), 2020000)
+	if w.ring.count != 1 {
+		t.Fatal("old utterance survived a full endpoint gap")
+	}
+}
+
+func TestMicrophoneWakeOnsetCannotStraddleMissingAudio(t *testing.T) {
+	g := newNativeActivityGate()
+	var frames [][]byte
+	for i := int64(0); i < 8; i++ {
+		ts := 1000000 + i*10000
+		if i >= 4 {
+			ts += 120000
+		}
+		g.captureGap(ts)
+		frames = append(frames, voiceFixture(30))
+	}
+	g.captureGap(1200000)
+	if g.wakePreRollHasVoice(frames, 8) {
+		t.Fatal("two 40ms bursts separated by a dropout opened a wake turn")
+	}
+	for i := int64(1); i <= 8; i++ {
+		g.captureGap(1200000 + i*10000)
+		frames = append(frames, voiceFixture(30))
+	}
+	if !g.wakePreRollHasVoice(frames, 8) {
+		t.Fatal("continuous speech after dropout was lost")
+	}
+}
+
+func TestMicrophoneRawGainLimitsBothEndsOfRamp(t *testing.T) {
+	pcm := make([]byte, 320)
+	binary.LittleEndian.PutUint16(pcm, 0x8000)
+	binary.LittleEndian.PutUint16(pcm[318:], 0x7fff)
+	start, end := limitedMicGain(16, 6, 32768)
+	peak, clipped := gainPCM16Ramp(pcm, start, end)
+	if clipped != 0 || peak != 23170 {
+		t.Fatalf("transient peak=%d clipped=%d", peak, clipped)
+	}
+	start, end = limitedMicGain(end, 6, 300)
+	if start >= 1 || end != 6 {
+		t.Fatal("quiet audio did not ramp back to configured gain")
+	}
+}

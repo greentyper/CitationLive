@@ -333,21 +333,44 @@ func (w *persistentCaptureWorker) publish(data []byte, ts int64) {
 	if !w.running {
 		return
 	}
-	if w.lastFrameUs > 0 && (ts <= w.lastFrameUs || ts-w.lastFrameUs > 50000) {
+	w.framesRead++
+	// Capture timestamps use the device monotonic clock across reconnects.
+	// Replayed packets must not refresh health or reach a new wake.
+	if ts <= w.lastFrameUs || ts > monotonicMicros()+100000 {
 		w.frameGaps++
+		return
+	}
+	if w.lastFrameUs > 0 && ts-w.lastFrameUs > captureContinuityUs {
+		w.frameGaps++
+		if ts-w.lastFrameUs >= captureEndpointUs {
+			w.ring.FlushPreWake()
+		}
 	}
 	w.lastFrameUs = ts
-	w.framesRead++
 	w.connected = true
 	if w.muted || ts < w.resumeUs {
 		return
 	}
 	w.ring.WriteFrame(data, ts)
+	frame := captureFrame{data: data, timestamp: ts}
 	for _, sub := range w.subscribers {
 		select {
-		case sub <- captureFrame{data: data, timestamp: ts}:
+		case sub <- frame:
+			continue
 		default:
-			// A stalled subscriber must not block capture.
+		}
+		// Prefer recent speech. A concurrent reader may have freed space
+		// already. Only this worker writes to a subscribed queue.
+		if len(sub) == cap(sub) {
+			select {
+			case <-sub:
+				w.droppedFrames++
+			default:
+			}
+		}
+		select {
+		case sub <- frame:
+		default:
 			w.droppedFrames++
 		}
 	}

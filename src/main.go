@@ -1242,7 +1242,7 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wake mi
 				cancel()
 				return
 			}
-			if activityGate != nil && !usingNativeCaptureService() {
+			if !usingNativeCaptureService() {
 				dcFilter.apply(filtered)
 			}
 			if inWakeCueGuard {
@@ -1439,12 +1439,10 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wake mi
 				appliedGain *= 0.125
 			}
 			startGain := appliedGain
-			if activityGate != nil && !usingNativeCaptureService() {
-				// Ramp across the frame, but reduce immediately if the new
-				// frame's peak would overload the signal at the old gain.
-				safeGain := 23170 / math.Max(1, float64(framePeak))
-				startGain = math.Min(lastAppliedGain, safeGain)
-				appliedGain = math.Min(appliedGain, safeGain)
+			if !usingNativeCaptureService() {
+				// The manual activity gate only exists on the processed
+				// backend. Raw capture needs peak protection independently.
+				startGain, appliedGain = limitedMicGain(lastAppliedGain, appliedGain, framePeak)
 				lastAppliedGain = appliedGain
 			}
 			maxAppliedGain = math.Max(maxAppliedGain, math.Max(startGain, appliedGain))

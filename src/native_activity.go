@@ -20,6 +20,7 @@ type nativeActivityGate struct {
 	consecutive        int
 	lastPhase          string
 	lastCaptureUs      int64
+	continuousFrames   int
 	background         []float64
 	threshold          float64
 	noiseFloor         float64
@@ -232,6 +233,12 @@ func (g *nativeActivityGate) preRollHasVoice(frames [][]byte, minimum int) bool 
 // Only a sustained burst close to the hardware wake may open a turn from
 // buffered audio. The wider pre-roll is still available once speech starts.
 func (g *nativeActivityGate) wakePreRollHasVoice(frames [][]byte, minimum int) bool {
+	// The current boundary frame is not part of the pre-roll yet.
+	// Keep older audio for transcription, but do not use it to qualify
+	// an onset across a break in capture.
+	if g.continuousFrames > 0 && len(frames) >= g.continuousFrames {
+		frames = frames[len(frames)-g.continuousFrames+1:]
+	}
 	const recentFrames = 65
 	if len(frames) > recentFrames {
 		frames = frames[len(frames)-recentFrames:]
@@ -380,20 +387,25 @@ func (g *nativeActivityGate) updateNoiseFloor(rms float64, speech bool) {
 	g.capQuietThreshold()
 }
 
+const (
+	captureContinuityUs = 50000
+	captureEndpointUs   = 710000
+)
+
 // A reconnect can leave subscribers waiting with the previous onset or
 // turn still open. Do not join speech across a missing endpoint's worth of
 // audio. A shorter discontinuity only invalidates consecutive-frame counts.
 func (g *nativeActivityGate) captureGap(timestamp int64) bool {
 	last := g.lastCaptureUs
 	g.lastCaptureUs = timestamp
-	if last <= 0 || timestamp <= 0 {
-		return false
-	}
 	delta := timestamp - last
-	if delta <= 0 || delta > 50000 {
+	if last <= 0 || delta <= 0 || delta > captureContinuityUs {
+		g.continuousFrames = 1
 		g.consecutive = 0
+	} else {
+		g.continuousFrames++
 	}
-	return delta < 0 || delta >= 710000
+	return last > 0 && timestamp > 0 && (delta < 0 || delta >= captureEndpointUs)
 }
 
 func (g *nativeActivityGate) observe(pcm []byte, phase string) nativeActivityEvent {
