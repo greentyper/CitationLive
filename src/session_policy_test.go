@@ -5,6 +5,22 @@ import (
 	"time"
 )
 
+func TestRetryAfterEmptyVoiceTurn(t *testing.T) {
+	now := time.Unix(100, 0)
+	if !canRetryVoiceInput(true, 0, now) || !canRetryVoiceInput(false, now.Add(time.Second).UnixNano(), now) {
+		t.Fatal("empty turn consumed a valid listening window")
+	}
+	if canRetryVoiceInput(false, now.UnixNano(), now) || canRetryVoiceInput(false, 0, now) {
+		t.Fatal("empty turn reopened a closed microphone")
+	}
+}
+
+func TestSpeechAboutSilenceIsAudible(t *testing.T) {
+	if isSilentOrEmptyOutput("The Sound of Silence") || !isSilentOrEmptyOutput("<!-- silence -->") {
+		t.Fatal("silence markers must match the whole output")
+	}
+}
+
 func TestMeaningfulSessionActivity(t *testing.T) {
 	cases := []struct {
 		name        string

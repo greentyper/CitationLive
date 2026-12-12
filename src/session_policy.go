@@ -5,6 +5,11 @@ import (
 	"time"
 )
 
+// A rejected turn must neither consume the wake nor extend a follow-up.
+func canRetryVoiceInput(initial bool, followUpUntil int64, now time.Time) bool {
+	return initial || now.UnixNano() < followUpUntil
+}
+
 // Echo guard timestamps come from CLOCK_MONOTONIC in microseconds, not Unix
 // nanoseconds. Keep the conversion in one place for the follow-up timer.
 func followUpDelay(nowUs, guardUntilUs int64) time.Duration {

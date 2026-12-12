@@ -122,5 +122,5 @@ func isSilentOrEmptyOutput(text string) bool {
 			return true
 		}
 	}
-	return strings.Contains(t, "silence") || strings.Contains(t, "no speech")
+	return t == "silence" || t == "no speech"
 }

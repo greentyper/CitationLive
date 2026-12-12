@@ -1491,7 +1491,7 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wakeUs 
 					// expires. Extend it while the user is speaking so the tail
 					// is not cut off.
 					if until := followUpUntil.Load(); until != 0 {
-						followUpUntil.Store(time.Now().Add(2 * time.Second).UnixNano())
+						followUpUntil.CompareAndSwap(until, max(until, time.Now().Add(2*time.Second).UnixNano()))
 						markFollowupGate(2 * time.Second)
 						log.Println("Follow-up speech start; extending follow-up window")
 					}
@@ -1587,7 +1587,6 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wakeUs 
 		return meaningfulInput.Load() || requestGuard.allowResponse()
 	}
 	var pendingToolCalls []any
-	pendingTurnComplete := false
 	playReplyAudio := func(audio []byte) error {
 		if len(audio) == 0 {
 			return nil
@@ -1637,7 +1636,6 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wakeUs 
 				inputText, outputText = "", ""
 				requestGuard.reset()
 				pendingToolCalls = nil
-				pendingTurnComplete = false
 				toolResults = map[string]M{}
 				if cfg.TestTrace {
 					c.mu.Lock()
@@ -1831,10 +1829,6 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wakeUs 
 					return
 				}
 			}
-			if pendingTurnComplete && requestGuard.allowResponse() {
-				content["turnComplete"] = true
-				pendingTurnComplete = false
-			}
 			if turn, ok := content["modelTurn"].(map[string]any); ok {
 				if parts, ok := turn["parts"].([]any); ok {
 					for _, p := range parts {
@@ -1911,63 +1905,30 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wakeUs 
 					s.touchActivity()
 					continue
 				}
-				if isSilentOrEmptyOutput(outputText) && musicSelection == nil {
+				// A completed turn without playable audio must release the input
+				// gate. A bare wake transcript is still waiting for a command.
+				if musicSelection == nil && !replyAudioSinceInput && !endAfterTurn {
+					accepted := allowTurnResponse()
 					inputEnded := nativeAwaitingResult.Swap(false)
-					pendingTurnComplete = false
-					requestGuard.reset()
-					s.stopPlayer()
-					c.setPhase("listening")
-					if inputEnded && isInitialWake.Load() && !meaningfulInput.Load() {
-						// A silent turn after hotword/room audio ended local input,
-						// but the first command is still pending. Keep the existing
-						// idle deadline and listen for fresh speech.
-						inputText, outputText = "", ""
-						pendingToolCalls = nil
-						postWakeSpeech.Store(false)
-						commands.end()
-						nativeAllowStart.Store(true)
-						log.Println("Silent wake turn; microphone rearmed for first command")
-					}
-					continue
-				}
-				if !allowTurnResponse() {
-					suppressedOutput := outputText
-					// Capture before clearing: a bare "Hey Google" often makes
-					// the model answer without any user transcript. That
-					// acknowledgement must not disarm the mic for the first
-					// command.
-					hadUserInput := strings.TrimSpace(inputText) != "" || meaningfulInput.Load()
-					initialWake := isInitialWake.Load()
-					nativeAwaitingResult.Store(false)
-					pendingTurnComplete = false
 					requestGuard.reset()
 					pendingToolCalls = nil
-					// A suppressed turn is noise. Drop every piece of state that
-					// could keep the session alive or authorize the next reply,
-					// but do not touch the idle timer: the normal idle watchdog
-					// must be able to close a noise-only session.
 					postWakeSpeech.Store(false)
 					meaningfulInput.Store(false)
-					replyAudioSinceInput = false
+					finalReplyDeadline.Store(0)
 					inputText, outputText = "", ""
 					commands.end()
-					if initialWake && !hadUserInput {
-						// No user request yet: keep listening for the first
-						// command instead of closing the wake window.
-						armFollowUp(5 * time.Second)
-						log.Println("Initial wake acknowledgment; keeping microphone armed for first command")
-					} else {
-						nativeAllowStart.Store(false)
-						followUpUntil.Store(0)
-						clearFollowupGate()
+					if !accepted {
+						c.mu.Lock()
+						count, _ := c.stats["unprompted_suppressed_turns"].(int)
+						c.stats["unprompted_suppressed_turns"] = count + 1
+						c.mu.Unlock()
 					}
-					c.mu.Lock()
-					count, _ := c.stats["unprompted_suppressed_turns"].(int)
-					c.stats["unprompted_suppressed_turns"] = count + 1
-					c.mu.Unlock()
-					log.Printf("Unprompted turn suppressed (isInitialWake=%v); output was %q", isInitialWake.Load(), suppressedOutput)
-					c.setPhase("listening")
-					isInitialWake.Store(false)
+					if !s.inputClosed.Load() && !nativeInputActive.Load() {
+						c.setPhase("listening")
+						if inputEnded {
+							nativeAllowStart.Store(canRetryVoiceInput(isInitialWake.Load(), followUpUntil.Load(), time.Now()))
+						}
+					}
 					continue
 				}
 				initialWake := isInitialWake.Load()
