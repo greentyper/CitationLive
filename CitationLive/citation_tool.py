@@ -854,9 +854,11 @@ def step4_install_gemini_assistant(adb_serial, api_key=None, model="models/gemin
     # citation_net.py installs a small /bin/sh wrapper at bin/citationvoice
     # (DNS/proxy) that execs citationvoice.real. Keep the wrapper and update the
     # real binary behind it.
-    wrapper_probe = subprocess.run(
-        [str(ADB), '-s', adb_serial, 'shell', 'head -c 2 /data/opt/citation-gemini/bin/citationvoice 2>/dev/null'],
-        stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace', timeout=15)
+    wrapper_probe = deploy_run(
+        [str(ADB), '-s', adb_serial, 'shell',
+         'file=/data/opt/citation-gemini/bin/citationvoice; '
+         'if test -e "$file"; then head -c 2 "$file"; fi'],
+        text=True, errors='replace', timeout=15)
     target_name = 'citationvoice.real' if wrapper_probe.stdout.startswith('#!') else 'citationvoice'
     target = f'/data/opt/citation-gemini/bin/{target_name}'
     install_asset_if_changed(adb_serial, bin_voice, target, '755')
@@ -1060,6 +1062,7 @@ def setup_spotify(adb_serial):
                'Spotify pairing is saved, but the speaker receiver is currently unavailable.'), 'WARN')
     else:
         log("Привязка не завершена за 2 минуты. Вы можете повторить попытку позже через меню [5].", 'WARN')
+    return bool(ready)
 
 
 def guide_google_client(callback):
@@ -1749,6 +1752,7 @@ def main():
     elif args.command == 'status':
         mode, ident = detect_mode(args.ip)
         print(json.dumps({'mode': mode, 'identifier': ident}))
+        return 0 if ident else 1
     elif args.command == 'rollback':
         if not args.ip:
             parser.error('rollback requires an explicit --ip')
@@ -1767,18 +1771,13 @@ def main():
         else:
             print("Укажите --ip адрес устройства.")
             return 1
-    elif args.command == 'spotify':
-        mode, ident = detect_mode(args.ip)
-        if ident:
-            setup_spotify(ident)
-        else:
-            print("Устройство не обнаружено по ADB.")
-    elif args.command == 'google':
-        mode, ident = detect_mode(args.ip)
-        if ident:
-            setup_google_calendar(ident)
-        else:
-            print("Устройство не обнаружено по ADB.")
+    elif args.command in ('spotify', 'google'):
+        _, ident = detect_mode(args.ip)
+        if not ident:
+            log(ui('Колонка не обнаружена по ADB.', 'Speaker not reachable over ADB.'), 'ERR')
+            return 1
+        setup = setup_spotify if args.command == 'spotify' else setup_google_calendar
+        return 0 if setup(ident) else 1
 
 
 if __name__ == '__main__':

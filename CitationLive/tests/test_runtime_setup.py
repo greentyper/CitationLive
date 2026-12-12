@@ -100,8 +100,31 @@ class InstallerReadinessTests(unittest.TestCase):
             patch.object(installer, "open_page"),
             patch.object(installer, "log"),
         ):
-            installer.setup_spotify("192.0.2.1:5555")
+            self.assertTrue(installer.setup_spotify("192.0.2.1:5555"))
         self.assertEqual(probes, [False, False, False, True])
+
+
+class CommandExitTests(unittest.TestCase):
+    def test_unreachable_device(self):
+        for command in ("status", "google", "spotify"):
+            with (
+                self.subTest(command=command),
+                patch.object(sys, "argv", ["citation_tool", command]),
+                patch.object(installer, "detect_mode", return_value=("NONE", None)),
+                patch("builtins.print"),
+            ):
+                self.assertEqual(installer.main(), 1)
+
+    def test_setup_exit_code_requires_confirmation(self):
+        for command, function in (("google", "setup_google_calendar"), ("spotify", "setup_spotify")):
+            for confirmed in (True, False, None):
+                with (
+                    self.subTest(command=command, confirmed=confirmed),
+                    patch.object(sys, "argv", ["citation_tool", command]),
+                    patch.object(installer, "detect_mode", return_value=("ADB_NETWORK", "192.0.2.1:5555")),
+                    patch.object(installer, function, return_value=confirmed),
+                ):
+                    self.assertEqual(installer.main(), 0 if confirmed else 1)
 
 
 class StockRollbackTests(unittest.TestCase):
