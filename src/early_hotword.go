@@ -75,35 +75,16 @@ func watchEarlyHotword() {
 					continue
 				}
 				groups, _ := state[4].(map[string]any)
-				mic, _ := groups["microphone"].(map[string]any)
-				if mic["state"] != "mic-unmuted" {
+				if muted, known := parseNativeMicMute(groups); !known || muted {
 					continue
 				}
 				lastWake = now
 				wakeUs := monotonicMicros() - time.Since(detectedAt).Microseconds()
-				go ctl.restartForEarlyHotword(wakeUs)
+				go ctl.startAfterNativeWake(nil, micWake{wakeHotword, wakeUs})
 			}
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
 		}
 		time.Sleep(time.Second)
 	}
-}
-
-func (c *controller) restartForEarlyHotword(wakeUs int64) {
-	started := time.Now()
-	if c.busy() {
-		c.stopSession(true)
-		// stop only cancels. The old session still owns the controller
-		// until capture and playback cleanup have both finished.
-		if !c.waitForIdle(2 * time.Second) {
-			log.Println("native hotword restart timed out waiting for the previous session")
-			return
-		}
-	}
-	if time.Now().UnixNano() < cancelledWakeUntil.Load() {
-		return
-	}
-	log.Printf("Native hotword accepted after %s", time.Since(started))
-	c.startAfterNativeWake(nil, wakeUs)
 }

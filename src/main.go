@@ -67,7 +67,7 @@ func cloud() (*websocket.Conn, error) {
 	return cloudContext(context.Background())
 }
 func cloudContext(ctx context.Context) (*websocket.Conn, error) {
-	return cloudContextActivity(ctx, false)
+	return cloudContextActivity(ctx, false, false, false)
 }
 func geminiLiveVoice() string {
 	voice := cfg.Voice
@@ -77,7 +77,7 @@ func geminiLiveVoice() string {
 	return voice
 }
 
-func cloudContextActivity(ctx context.Context, manualActivity bool, musicPlaying ...bool) (*websocket.Conn, error) {
+func cloudContextActivity(ctx context.Context, manualActivity, isMusic, djWake bool) (*websocket.Conn, error) {
 	netDialer := &net.Dialer{
 		Timeout:   12 * time.Second,
 		KeepAlive: 30 * time.Second,
@@ -159,7 +159,6 @@ func cloudContextActivity(ctx context.Context, manualActivity bool, musicPlaying
 		},
 	})
 	setup["setup"].(M)["tools"].([]M)[0]["functionDeclarations"] = declarations
-	isMusic := len(musicPlaying) > 0 && musicPlaying[0]
 	declarations = append(declarations,
 		M{"name": "end_session", "description": "Завершить разговор и закрыть микрофон сразу после текущего ответа. Вызывай end_session, когда разговор явно закончен: прощание, «спасибо», «хватит», «отбой», «пока», «всё», «стоп», «не хочу», «не надо», либо пользователь явно отказывается продолжать. Также вызывай при командах управления музыкой и громкостью и когда играет музыка и нужно вернуть её громкость после короткого ответа. На обычный вопрос или ответ end_session не обязателен: окно продолжения и таймер простоя закроют сессию сами, и микрофон не нужно держать открытым ради случайного фонового шума. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО вызывать end_session, если ты не расслышал речь или переспрашиваешь.", "parameters": M{"type": "OBJECT", "properties": M{}}},
 		M{"name": "get_time", "description": "Get the real current local time and date. Returns time/date/weekday plus `iso`/`local_iso` RFC3339 with the correct offset. Always use for current time/date and for converting reminder/calendar times, including colloquial Russian «Сколько время?», «Сколько времени?», «Который час?» and «Какое сейчас время?». A question about the duration of an event is different.", "parameters": M{"type": "OBJECT", "properties": M{"timezone": M{"type": "STRING", "description": "Optional IANA timezone; omit for speaker local time."}}}},
@@ -221,7 +220,7 @@ func cloudContextActivity(ctx context.Context, manualActivity bool, musicPlaying
 		text += " Отвечай кратко и емко. Если пользователь задает вопрос или просит что-то рассказать — ответь и жди возможных уточнений, не вызывай end_session сам. Если спрашивают, какой плейлист или подборка играет, вызывай get_current_music и назови поле playlist или context."
 		parts[0]["text"] = parts[0]["text"].(string) + text
 	}
-	if isRecentDJWake() {
+	if djWake {
 		parts[0]["text"] = parts[0]["text"].(string) + "\nВАЖНО: Эта сессия активирована напрямую голосовым ключевым словом «Диджей» (Hey DJ). Пользователь сейчас обращается непосредственно к Spotify AI DJ! Любое музыкальное пожелание, жанр, настроение, темп или просьбу в этой реплике (например «включи что-нибудь новое», «поставь рок», «что-нибудь спокойное») ОБЯЗАТЕЛЬНО передай в функцию spotify_dj_prompt с переводом запроса на естественный английский язык в параметре prompt."
 	}
 	if err := c.WriteJSON(setup); err != nil {
@@ -533,6 +532,7 @@ func (s *session) touchActivity() {
 }
 
 type controller struct {
+	lastHotwordUs        int64
 	mu                   sync.Mutex
 	active               *session
 	lastError            string
@@ -540,6 +540,7 @@ type controller struct {
 	stats                M
 	connectingCancel     context.CancelFunc
 	connectingGeneration uint64
+	wakeGeneration       uint64
 }
 
 var ctl = controller{state: "idle"}
@@ -660,10 +661,13 @@ func led(name string) {
 	_, _ = wampCall("com.harman.ledAnimate", name)
 }
 func (c *controller) stop() {
-	c.stopSession(false)
-}
-func (c *controller) stopSession(forWake bool) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.wakeGeneration++
+	c.stopSessionLocked(false)
+}
+
+func (c *controller) stopSessionLocked(forWake bool) {
 	if c.connectingCancel != nil {
 		c.connectingCancel()
 	}
@@ -675,11 +679,24 @@ func (c *controller) stopSession(forWake bool) {
 		s.cancel()
 		s.conn.Close()
 	}
-	c.mu.Unlock()
-	nativeHoldStart.Store(false)
 }
-func (c *controller) start() { c.startAfterNativeWake(nil, 0) }
+
+func (c *controller) updateMicMute(muted bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	globalCaptureWorker.setMuted(muted)
+	if muted {
+		c.wakeGeneration++
+		c.stopSessionLocked(false)
+	}
+}
+
+func (c *controller) start() { c.startAfterNativeWake(nil, micWake{}) }
 func (c *controller) startFromNativeHold() {
+	wake := micWake{wakeTouch, monotonicMicros()}
+	if muted, known := nativeMicMuteState(); !known || muted {
+		return
+	}
 	// Light Gemini's listening ring immediately on hold so AudioUI leaves
 	// assistant-idle with transition="" instead of defaulting to 001_hotword.
 	_ = applyNativePhase("listening")
@@ -721,8 +738,7 @@ func (c *controller) startFromNativeHold() {
 		}
 		_ = grpcCall("StopAllTts", nil)
 	}()
-	nativeHoldStart.Store(true)
-	c.startAfterNativeWake(nativeStopped, 0)
+	c.startAfterNativeWake(nativeStopped, wake)
 }
 func (c *controller) waitForIdle(timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
@@ -739,17 +755,63 @@ func (c *controller) waitForIdle(timeout time.Duration) bool {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
-func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wakeUs int64) {
+
+// The firmware can report one hotword both through logcat and WAMP.
+// A delayed duplicate must not cancel the connection opened by the first.
+func (c *controller) acceptWakeLocked(wake micWake, busy bool) bool {
+	if wake.source == wakeManual || wake.source == wakeTouch {
+		return !busy
+	}
+	if wake.source == wakeHotword && wake.atUs > 0 {
+		if c.lastHotwordUs != 0 && wake.atUs-c.lastHotwordUs < 750000 {
+			return false
+		}
+		c.lastHotwordUs = wake.atUs
+	}
+	return true
+}
+
+// Reserve the local microphone before waiting for the old mixer or cloud
+// session to close. Only the newest uncancelled wake may claim the controller.
+func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wake micWake) {
 	wakeStarted := time.Now()
-	if nativeStopped != nil && !c.waitForIdle(2*time.Second) {
-		log.Println("native wake dropped: previous session did not close in time")
-		nativeHoldStart.Store(false)
+	c.mu.Lock()
+	busy := c.active != nil || c.connectingCancel != nil || c.state != "idle"
+	if !c.acceptWakeLocked(wake, busy) {
+		c.mu.Unlock()
 		return
 	}
-	c.mu.Lock()
-	if c.active != nil || c.connectingCancel != nil || c.state != "idle" {
+	c.wakeGeneration++
+	ticket := c.wakeGeneration
+	c.mu.Unlock()
+	earlyMic, earlyError := openBufferedNativeCapture(wake)
+	if earlyError != nil {
+		c.mu.Lock()
+		if ticket == c.wakeGeneration && !busy {
+			c.lastError = "microphone start failed: " + clean(earlyError)
+		}
 		c.mu.Unlock()
-		nativeHoldStart.Store(false)
+		log.Println("microphone start failed:", clean(earlyError))
+		return
+	}
+	defer earlyMic.close()
+	if busy {
+		c.mu.Lock()
+		if ticket != c.wakeGeneration {
+			c.mu.Unlock()
+			return
+		}
+		c.stopSessionLocked(true)
+		c.mu.Unlock()
+		if !c.waitForIdle(4 * time.Second) {
+			log.Println("native wake dropped: previous session did not close in time")
+			return
+		}
+	}
+	c.mu.Lock()
+	if ticket != c.wakeGeneration || c.active != nil || c.connectingCancel != nil || c.state != "idle" ||
+		(wake.source != wakeManual && time.Now().UnixNano() < cancelledWakeUntil.Load()) {
+		c.mu.Unlock()
 		return
 	}
 	c.state = "connecting"
@@ -759,7 +821,7 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wakeUs 
 	generation := c.connectingGeneration
 	c.connectingCancel = connectingCancel
 	c.mu.Unlock()
-	touchStart := nativeHoldStart.Swap(false)
+	djWake := wake.source == wakeDJ
 	resetVoiceQueryBuffer()
 	defer func() {
 		connectingCancel()
@@ -769,34 +831,12 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wakeUs 
 		}
 		c.mu.Unlock()
 	}()
-	// Subscribe before any mixer/RPC work. Wake-event delivery can lag actual
-	// speech, so the bounded local pre-roll also preserves the command onset.
-	earlyMic, earlyError := openBufferedNativeCapture(wakeUs)
-	if earlyError != nil {
-		_ = ducking.Restore()
-		c.mu.Lock()
-		c.state = "idle"
-		c.lastError = "microphone start failed"
-		c.mu.Unlock()
-		c.setPhase("idle")
-		nativeHoldStart.Store(false)
-		return
-	}
 	adoptedMic := false
 	defer func() {
 		if !adoptedMic {
-			earlyMic.close()
 			_ = ducking.Restore()
 		}
 	}()
-	if wakeUs == 0 && earlyMic.wakeBoundaryUs != 0 && !isRecentDJWake() {
-		// A manual start must wait for new speech, regardless of earlier room
-		// audio. A touch hold can retain a short onset for a later real turn.
-		earlyMic.uploadAfterUs = earlyMic.wakeBoundaryUs
-		if touchStart {
-			earlyMic.uploadAfterUs -= 300000
-		}
-	}
 	// Overlap the cloud handshake with local ducking, Google cancellation and
 	// LED setup. Capture is already subscribed, so no command audio is lost.
 	setupStarted := time.Now()
@@ -808,7 +848,7 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wakeUs 
 	cloudReady := make(chan cloudConnectionResult)
 	go func() {
 		musicAtWake := nativeMusicPlayingFast()
-		conn, err := cloudContextActivity(connectingCtx, usingNativeCaptureService(), musicAtWake)
+		conn, err := cloudContextActivity(connectingCtx, usingNativeCaptureService(), musicAtWake, djWake)
 		select {
 		case cloudReady <- cloudConnectionResult{conn: conn, err: err, musicAtWake: musicAtWake}:
 		case <-connectingCtx.Done():
@@ -844,8 +884,7 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wakeUs 
 		}
 	}
 	resetWakeSFXTracking()
-	djWake := isRecentDJWake()
-	keepWakeSpeech := wakeUs != 0 && !touchStart && !djWake && usingNativeCaptureService()
+	keepWakeSpeech := wake.source == wakeHotword && usingNativeCaptureService()
 	go playWakeSFX(djWake)
 	log.Printf("Wake cue dispatched after %s", time.Since(wakeStarted))
 	if !cfg.NativeBehavior && !keepWakeSpeech {
@@ -1245,7 +1284,7 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wakeUs 
 					// speech that may never come. A touch-panel hold has no
 					// command before the cue, so its pre-roll is silence or
 					// our own cue and must not open a turn.
-					if wakeUs != 0 && !touchStart && activityGate.wakePreRollHasVoice(activityPreRoll, minimumVoice) {
+					if wake.source == wakeHotword && activityGate.wakePreRollHasVoice(activityPreRoll, minimumVoice) {
 						activityGate.forceStart()
 						// Wake-only pre-roll must leave time for the actual command.
 						activityGate.minEnd = activityGate.frames + 150
@@ -2307,6 +2346,10 @@ func watch() {
 			for i, t := range topics {
 				c.WriteJSON([]any{32, i + 1, M{}, t})
 			}
+			// A mute transition may have happened while WAMP was disconnected.
+			if muted, known := nativeMicMuteState(); known {
+				ctl.updateMicMute(muted)
+			}
 			if cfg.NativeBehavior && !ctl.busy() {
 				go func() { _ = applyNativePhase("idle") }()
 			}
@@ -2350,12 +2393,9 @@ func watch() {
 				if !ok {
 					continue
 				}
-				if microphone, ok := state["microphone"].(map[string]any); ok {
-					muted := microphone["state"] == "mic-muted"
+				if muted, known := parseNativeMicMute(state); known {
+					ctl.updateMicMute(muted)
 					if muted {
-						if !assistantBackgroundActive() {
-							ctl.stop()
-						}
 						continue
 					}
 				}
@@ -2423,12 +2463,7 @@ func watch() {
 					if lastVoice != voiceState || time.Since(lastWakeTime) > 2000*time.Millisecond {
 						lastWakeTime = time.Now()
 						lastVoice = voiceState
-						if ctl.busy() {
-							log.Println("Wake word received while busy; interrupting prior session")
-							ctl.stopSession(true)
-						}
-						// Capture must subscribe at the wake event, before RPC timeouts.
-						go ctl.startAfterNativeWake(nativeStopped, monotonicMicros())
+						go ctl.startAfterNativeWake(nativeStopped, micWake{wakeHotword, monotonicMicros()})
 					}
 					continue
 				}
@@ -3308,6 +3343,10 @@ func main() {
 	http.HandleFunc("/start", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "POST" {
 			w.WriteHeader(405)
+			return
+		}
+		if muted, known := nativeMicMuteState(); !known || muted {
+			http.Error(w, "microphone muted or unavailable", http.StatusConflict)
 			return
 		}
 		go ctl.start()

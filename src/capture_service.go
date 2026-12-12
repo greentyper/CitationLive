@@ -19,19 +19,18 @@ func captureHealth() M {
 	defer w.mu.Unlock()
 	out := M{
 		"running": false, "worker_running": w.running, "connected": w.connected,
-		"backend": cfg.MicrophoneBackend, "frames_read": w.framesRead,
+		"backend": cfg.MicrophoneBackend, "frames_read": w.framesRead, "muted": w.muted,
 		"read_errors": w.readErrors, "frame_gaps": w.frameGaps, "subscriber_drops": w.droppedFrames,
 	}
 	if ring := w.ring; ring != nil {
 		ring.mu.RLock()
 		defer ring.mu.RUnlock()
 		out["buffered_frames"] = ring.count
-		if ring.count > 0 {
-			latest := ring.frames[(ring.head+ring.capacity-1)%ring.capacity]
-			age := (monotonicMicros() - latest.timestamp) / 1000
-			out["latest_frame_age_ms"] = age
-			out["running"] = w.running && w.connected && age >= -100 && age <= 1000
-		}
+	}
+	if w.lastFrameUs > 0 {
+		age := (monotonicMicros() - w.lastFrameUs) / 1000
+		out["latest_frame_age_ms"] = age
+		out["running"] = w.running && w.connected && age >= -100 && age <= 1000
 	}
 	return out
 }

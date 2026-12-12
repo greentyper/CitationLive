@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/exec"
 	"strings"
-	"sync/atomic"
 	"time"
 )
 
@@ -16,17 +15,6 @@ const (
 	djWakeDict   = "/tmp/citation-kws/dj.dict"
 	djWakeKWS    = "/tmp/citation-kws/dj.kws"
 )
-
-var djWakeTriggeredAtUs atomic.Int64
-
-func isRecentDJWake() bool {
-	at := djWakeTriggeredAtUs.Load()
-	if at == 0 {
-		return false
-	}
-	diff := monotonicMicros() - at
-	return diff >= 0 && diff <= 4000000
-}
 
 func djWakeInstalled() bool {
 	if _, err := os.Stat(djWakeBinary); err != nil {
@@ -94,28 +82,13 @@ func watchDJWake() {
 				if wakeSuppressed() {
 					continue
 				}
-				if ctl.busy() {
-					log.Println("DJ wake word received while busy; interrupting prior session")
-					ctl.stop()
-					deadline := time.Now().Add(500 * time.Millisecond)
-					for ctl.busy() && time.Now().Before(deadline) {
-						time.Sleep(20 * time.Millisecond)
-					}
-				}
-				state, err := wampCallTimeout(100*time.Millisecond, "com.harman.stateGet", M{})
-				if err == nil && len(state) >= 5 {
-					if groups, ok := state[4].(map[string]any); ok {
-						if mic, ok := groups["microphone"].(map[string]any); ok {
-							if mic["state"] == "mic-muted" {
-								continue
-							}
-						}
-					}
+				wake := micWake{wakeDJ, monotonicMicros()}
+				if muted, known := nativeMicMuteState(); !known || muted {
+					continue
 				}
 				lastWake = now
-				djWakeTriggeredAtUs.Store(monotonicMicros())
-				log.Println("custom DJ hotword detected:", line)
-				go ctl.start()
+				log.Println("custom DJ hotword detected")
+				go ctl.startAfterNativeWake(nil, wake)
 			}
 		}()
 

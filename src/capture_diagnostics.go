@@ -177,25 +177,47 @@ func (r *AudioRingBuffer) GetPreRollFrames(args ...any) []captureFrame {
 }
 
 type persistentCaptureWorker struct {
-	mu            sync.Mutex
-	ring          *AudioRingBuffer
-	subscribers   map[uint64]chan captureFrame
-	nextSubID     uint64
-	framesRead    uint64
-	readErrors    uint64
-	droppedFrames uint64
-	frameGaps     uint64
-	lastFrameUs   int64
-	source        *nativeCapture
-	running       bool
-	connected     bool
-	stopChan      chan struct{}
-	stoppedChan   chan struct{}
+	mu             sync.Mutex
+	muted          bool
+	resumeUs       int64
+	subscriberStop chan struct{}
+	ring           *AudioRingBuffer
+	subscribers    map[uint64]chan captureFrame
+	nextSubID      uint64
+	framesRead     uint64
+	readErrors     uint64
+	droppedFrames  uint64
+	frameGaps      uint64
+	lastFrameUs    int64
+	source         *nativeCapture
+	running        bool
+	connected      bool
+	stopChan       chan struct{}
+	stoppedChan    chan struct{}
 }
 
 var globalCaptureWorker = &persistentCaptureWorker{
 	ring:        NewAudioRingBuffer(400),
 	subscribers: make(map[uint64]chan captureFrame),
+}
+
+// Keep the service health probe live during mute, but discard all audio.
+// Flush both transitions so late frames from the muted interval cannot be
+// included in the next wake's pre-roll.
+func (w *persistentCaptureWorker) setMuted(muted bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.muted != muted {
+		w.muted = muted
+		if muted {
+			w.closeSubscribersLocked()
+		} else {
+			w.resumeUs = monotonicMicros()
+		}
+		if w.ring != nil {
+			w.ring.FlushPreWake()
+		}
+	}
 }
 
 func (w *persistentCaptureWorker) isRunning() bool {
@@ -208,61 +230,47 @@ func (w *persistentCaptureWorker) subscribe(preRollChunks int) (*nativeCapture, 
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if !w.running {
-		return nil, io.EOF
-	}
-	framesCh := make(chan captureFrame, 1600)
-	bufferStop := make(chan struct{})
-
-	// Pre-fill with pre-roll frames only if requested (for wake boundary capture, preRollChunks == 0)
-	if preRollChunks > 0 {
-		preRoll := w.ring.GetPreRollFrames(preRollChunks)
-		for _, f := range preRoll {
-			framesCh <- f
-		}
-	}
-
-	w.nextSubID++
-	subID := w.nextSubID
-	w.subscribers[subID] = framesCh
-
-	return &nativeCapture{
-		frames:     framesCh,
-		bufferStop: bufferStop,
-		workerStop: w.stopChan,
-		subID:      subID,
-		isSub:      true,
-		worker:     w,
-	}, nil
+	return w.subscribeLocked(preRollChunks)
 }
 
-// subscribeAtWakeBoundary subscribes to incoming capture frames starting strictly from the wake-word boundary,
-// explicitly flushing any pre-wake audio recorded prior to the wake-word trigger.
 func (w *persistentCaptureWorker) subscribeAtWakeBoundary() (*nativeCapture, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-
-	if !w.running {
-		return nil, io.EOF
-	}
 	if w.ring != nil {
 		w.ring.FlushPreWake()
 	}
+	return w.subscribeLocked(0)
+}
 
-	framesCh := make(chan captureFrame, 1600)
-	bufferStop := make(chan struct{})
+func (w *persistentCaptureWorker) closeSubscribersLocked() {
+	if w.subscriberStop != nil {
+		close(w.subscriberStop)
+		w.subscriberStop = nil
+	}
+	clear(w.subscribers)
+}
 
+func (w *persistentCaptureWorker) subscribeLocked(preRollChunks int) (*nativeCapture, error) {
+	if !w.running {
+		return nil, io.EOF
+	}
+	if w.muted {
+		return nil, errors.New("microphone muted")
+	}
+	if w.subscriberStop == nil {
+		w.subscriberStop = make(chan struct{})
+	}
+	frames := make(chan captureFrame, 1600)
+	if preRollChunks > 0 {
+		for _, frame := range w.ring.GetPreRollFrames(min(preRollChunks, cap(frames))) {
+			frames <- frame
+		}
+	}
 	w.nextSubID++
-	subID := w.nextSubID
-	w.subscribers[subID] = framesCh
-
+	w.subscribers[w.nextSubID] = frames
 	return &nativeCapture{
-		frames:     framesCh,
-		bufferStop: bufferStop,
-		workerStop: w.stopChan,
-		subID:      subID,
-		isSub:      true,
-		worker:     w,
+		frames: frames, bufferStop: make(chan struct{}), workerStop: w.subscriberStop,
+		subID: w.nextSubID, isSub: true, worker: w,
 	}, nil
 }
 
@@ -304,7 +312,7 @@ func stopPersistentCapture() {
 	globalCaptureWorker.running = false
 	globalCaptureWorker.connected = false
 	close(globalCaptureWorker.stopChan)
-	clear(globalCaptureWorker.subscribers)
+	globalCaptureWorker.closeSubscribersLocked()
 	stopped := globalCaptureWorker.stoppedChan
 	source := globalCaptureWorker.source
 	globalCaptureWorker.mu.Unlock()
@@ -331,6 +339,9 @@ func (w *persistentCaptureWorker) publish(data []byte, ts int64) {
 	w.lastFrameUs = ts
 	w.framesRead++
 	w.connected = true
+	if w.muted || ts < w.resumeUs {
+		return
+	}
 	w.ring.WriteFrame(data, ts)
 	for _, sub := range w.subscribers {
 		select {
@@ -462,22 +473,47 @@ func openSessionWithPreRoll(ring *AudioRingBuffer) (chan []byte, error) {
 	return ch, nil
 }
 
-func openBufferedNativeCapture(wakeUs int64) (*nativeCapture, error) {
+type wakeSource int
+
+const (
+	wakeManual wakeSource = iota
+	wakeTouch
+	wakeHotword
+	wakeDJ
+)
+
+type micWake struct {
+	source wakeSource
+	atUs   int64
+}
+
+func (wake micWake) prefixUs() int64 {
+	switch wake.source {
+	case wakeHotword:
+		return 2500000
+	case wakeDJ:
+		return 3000000
+	case wakeTouch:
+		return 300000
+	default:
+		return 0
+	}
+}
+
+func openBufferedNativeCapture(wake micWake) (*nativeCapture, error) {
 	if globalCaptureWorker.isRunning() {
-		// Gemini Live setup can take ~2 s after the hotword. Keep enough
-		// pre-roll to cover the command spoken during that gap, not just the
-		// wake word. The ring is 4 s; upload the last 2.5 s.
-		if wakeUs == 0 {
-			wakeUs = monotonicMicros()
+		now := monotonicMicros()
+		if wake.atUs == 0 {
+			wake.atUs = now
 		}
-		capture, err := globalCaptureWorker.subscribe(300)
+		// Include delivery latency in the snapshot. The ring bounds the
+		// history to four seconds; uploadAfterUs still limits what is sent.
+		after := wake.atUs - wake.prefixUs()
+		chunks := max(300, min(400, int((now-after+9999)/10000)))
+		capture, err := globalCaptureWorker.subscribe(chunks)
 		if capture != nil {
-			preRollUs := int64(2500000)
-			if isRecentDJWake() {
-				preRollUs = 3000000
-			}
-			capture.wakeBoundaryUs = wakeUs
-			capture.uploadAfterUs = wakeUs - preRollUs
+			capture.wakeBoundaryUs = wake.atUs
+			capture.uploadAfterUs = after
 		}
 		return capture, err
 	}

@@ -217,7 +217,7 @@ func (g *nativeActivityGate) wakePreRollHasVoice(frames [][]byte, minimum int) b
 	if len(frames) > recentFrames {
 		frames = frames[len(frames)-recentFrames:]
 	}
-	threshold := math.Max(7, g.noiseFloor*1.55)
+	threshold := math.Min(20, math.Max(7, g.noiseFloor*1.55))
 	consecutive := 0
 	for _, frame := range frames {
 		rms, zcr, lowRatio := nativeFrameVoiceFeatures(frame)
@@ -314,10 +314,10 @@ func (g *nativeActivityGate) warm(pcm []byte) {
 // Recalibrate down when the mixer has attenuated the pre-wake background.
 // Never raise the threshold from live audio, which may contain the command.
 func (g *nativeActivityGate) observeDuckedBackground(pcm []byte) {
-	rms := nativeFrameACRMS(pcm)
+	rms, zcr, low := nativeFrameVoiceFeatures(pcm)
 	// Never learn speech, the wake cue or a transient as background. Only
 	// lower the threshold; live audio must not make the gate deaf.
-	if rms > g.threshold*1.5 {
+	if rms > g.threshold*1.5 || g.voiceLikeAt(rms, zcr, low, 6) {
 		g.duckedCount = 0
 		return
 	}
@@ -326,16 +326,10 @@ func (g *nativeActivityGate) observeDuckedBackground(pcm []byte) {
 	if g.duckedCount == len(g.duckedLevels) {
 		slices.Sort(g.duckedLevels[:])
 		duckedMedian := g.duckedLevels[9]
-		target := math.Max(6, duckedMedian*1.3)
-		// Never calibrate below the learned room floor: a quiet ducked
-		// passage is not proof that the room itself got quieter.
-		floor := math.Max(6, g.noiseFloor*1.5)
-		if target < floor {
-			target = floor
-		}
-		if target > 20 {
-			target = 20
-		}
+		// A pre-wake burst can dominate the original noise estimate.
+		// Requiring the new threshold to exceed that old floor prevented
+		// any recovery, even after 200 ms of near silence.
+		target := math.Max(6.5, duckedMedian*1.5)
 		if target < g.threshold {
 			g.threshold = target
 			g.noiseFloor = math.Max(3, duckedMedian)
@@ -431,7 +425,7 @@ func (g *nativeActivityGate) observeWithWakeCue(pcm []byte, phase string, cueOve
 		speechThreshold = math.Min(speechThreshold, 5.0)
 	}
 	if cueOverlap && !g.active {
-		speechThreshold = math.Max(speechThreshold, math.Max(12, g.noiseFloor*1.55))
+		speechThreshold = math.Min(20, math.Max(speechThreshold, math.Max(12, g.noiseFloor*1.55)))
 	}
 	speech := g.voiceLikeAt(rms, zcr, lowRatio, speechThreshold)
 	if g.active {

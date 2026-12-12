@@ -90,11 +90,6 @@ func applyNativePhase(phase string) bool {
 	return true
 }
 
-// nativeHoldStart marks a session opened by the touch-panel hold rather than a
-// hardware wake word. The touch hold has no spoken command before the cue, so
-// the wake-path pre-roll must not be force-submitted as an empty turn.
-var nativeHoldStart atomic.Bool
-
 var cancelledWakeUntil atomic.Int64
 var assistantAudioUntil atomic.Int64
 var googleVoiceGuardActive atomic.Bool

@@ -17,7 +17,7 @@ func TestMicrophoneWakeUsesWorkerDuringReconnect(t *testing.T) {
 	t.Cleanup(func() { globalCaptureWorker = old })
 	w := &persistentCaptureWorker{running: true, ring: NewAudioRingBuffer(400), subscribers: make(map[uint64]chan captureFrame)}
 	globalCaptureWorker = w
-	capture, err := openBufferedNativeCapture(0)
+	capture, err := openBufferedNativeCapture(micWake{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +70,7 @@ func TestMicrophonePreRollAndConnectionBacklogAreContiguous(t *testing.T) {
 		w.ring.WriteFrame(frame, now-int64(300-i)*10000)
 	}
 	detected := now - 85000
-	capture, err := openBufferedNativeCapture(detected)
+	capture, err := openBufferedNativeCapture(micWake{wakeHotword, detected})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -356,5 +356,169 @@ func TestMicrophoneHealthCountsGapsAndSlowSubscribers(t *testing.T) {
 	w.publish(voiceFixture(20), now+10000)
 	if captureHealth()["running"] == true || w.framesRead != 3 {
 		t.Fatal("late frame revived a stopped microphone")
+	}
+}
+
+func TestMicrophoneDelayedWakeRetainsFullPrefix(t *testing.T) {
+	old := globalCaptureWorker
+	t.Cleanup(func() { globalCaptureWorker = old })
+	w := &persistentCaptureWorker{running: true, ring: NewAudioRingBuffer(400), subscribers: make(map[uint64]chan captureFrame)}
+	globalCaptureWorker = w
+	now := monotonicMicros()
+	for i := int64(400); i > 0; i-- {
+		w.publish(voiceFixture(10), now-i*10000)
+	}
+	sub, err := openBufferedNativeCapture(micWake{wakeHotword, now - 1200000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.close()
+	_, first, err := sub.read()
+	if err != nil || first > sub.uploadAfterUs {
+		t.Fatalf("lost %d us of requested audio during delayed wake: %v", first-sub.uploadAfterUs, err)
+	}
+}
+
+func TestMicrophoneQuietSpeechAfterLoudPreWakeNoise(t *testing.T) {
+	g := newNativeActivityGate()
+	for i := 0; i < 50; i++ {
+		g.warm(noiseFixture(180))
+	}
+	g.allowStart = false
+	for i := 0; i < 200; i++ {
+		g.observe(voiceFixture(0), "listening")
+	}
+	g.markWakeBoundary()
+	for i := 0; i < 25; i++ {
+		g.observeDuckedBackground(voiceFixture(0))
+		g.observe(voiceFixture(0), "listening")
+	}
+	for i := 0; i < 20; i++ {
+		if g.observe(voiceFixture(12), "listening").start {
+			return
+		}
+	}
+	t.Fatalf("quiet speech lost after noise stopped: floor=%.1f threshold=%.1f", g.noiseFloor, g.threshold)
+}
+
+func TestMicrophoneWakeCueThresholdIsBounded(t *testing.T) {
+	g := newNativeActivityGate()
+	for i := 0; i < 50; i++ {
+		g.warm(noiseFixture(180))
+	}
+	g.observe(voiceFixture(0), "listening")
+	g.markWakeBoundary()
+	g.quickWakeUntil = g.frames + 80
+	voice := voiceFixture(40)
+	for i := 0; i < len(voice)/2; i++ {
+		sample := int16(binary.LittleEndian.Uint16(voice[i*2:]))
+		harmonic := int16(42 * math.Sin(2*math.Pi*1000*float64(i)/16000))
+		binary.LittleEndian.PutUint16(voice[i*2:], uint16(sample+harmonic))
+	}
+	for i := 0; i < 10; i++ {
+		if g.observeWithWakeCue(voice, "listening", true).start {
+			return
+		}
+	}
+	t.Fatalf("wake threshold exceeded live ceiling after loud history: floor=%.1f", g.noiseFloor)
+}
+
+func TestMicrophoneMuteDiscardsBacklogAndDelayedAudio(t *testing.T) {
+	old := globalCaptureWorker
+	t.Cleanup(func() { globalCaptureWorker = old })
+	w := &persistentCaptureWorker{running: true, ring: NewAudioRingBuffer(400), subscribers: make(map[uint64]chan captureFrame)}
+	globalCaptureWorker = w
+	sub, err := w.subscribe(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.close()
+	w.publish(voiceFixture(10), monotonicMicros()-30000)
+	w.setMuted(true)
+	w.publish(voiceFixture(20), monotonicMicros()-20000)
+	if h := captureHealth(); h["running"] != true || h["muted"] != true || h["buffered_frames"] != 0 {
+		t.Fatalf("bad health during mute: %v", h)
+	}
+	if _, err := w.subscribe(0); err == nil {
+		t.Fatal("opened microphone while muted")
+	}
+	w.setMuted(false)
+	w.publish(voiceFixture(30), w.resumeUs-10000)
+	w.publish(voiceFixture(40), w.resumeUs+10000)
+	if _, _, err := sub.read(); !errors.Is(err, io.EOF) {
+		t.Fatal("old subscription returned audio after mute")
+	}
+	if frames := w.ring.GetPreRoll(10); len(frames) != 1 || !bytes.Equal(frames[0], voiceFixture(40)) {
+		t.Fatal("pre-mute or delayed muted audio leaked into new wake")
+	}
+}
+
+func TestMicrophoneRepeatWakeBuffersDuringCleanupAndHonoursStop(t *testing.T) {
+	old := globalCaptureWorker
+	t.Cleanup(func() { globalCaptureWorker = old })
+	w := &persistentCaptureWorker{running: true, ring: NewAudioRingBuffer(400), subscribers: make(map[uint64]chan captureFrame)}
+	globalCaptureWorker = w
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := controller{state: "connecting", connectingCancel: cancel}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.startAfterNativeWake(nil, micWake{wakeHotword, monotonicMicros()})
+	}()
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("old connection not cancelled")
+	}
+	w.publish(voiceFixture(40), monotonicMicros())
+	w.mu.Lock()
+	buffered := len(w.subscribers[1])
+	w.mu.Unlock()
+	c.stop()
+	c.mu.Lock()
+	c.connectingCancel = nil
+	c.state = "idle"
+	c.mu.Unlock()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("pending wake did not finish")
+	}
+	if buffered != 1 || len(w.subscribers) != 0 || c.busy() {
+		t.Fatalf("buffered=%d subscriptions=%d busy=%v", buffered, len(w.subscribers), c.busy())
+	}
+}
+
+func TestMicrophoneWakeSourceKeepsSeparateHistory(t *testing.T) {
+	for source, want := range map[wakeSource]int64{wakeHotword: 2500000, wakeDJ: 3000000, wakeManual: 0, wakeTouch: 300000} {
+		if got := (micWake{source: source}).prefixUs(); got != want {
+			t.Fatalf("source %d: prefix %d, want %d", source, got, want)
+		}
+	}
+}
+
+func TestMicrophoneDuckingDoesNotLearnQuietVoiceAsNoise(t *testing.T) {
+	g := newNativeActivityGate()
+	g.threshold = 20
+	g.noiseFloor = 15
+	for i := 0; i < 30; i++ {
+		g.observeDuckedBackground(voiceFixture(9))
+	}
+	if g.duckedCount != 0 || g.threshold != 20 {
+		t.Fatal("learned voice as the new room level")
+	}
+}
+
+func TestMicrophoneDuplicateHardwareWakeDoesNotInterruptSetup(t *testing.T) {
+	for _, order := range [][2]int64{{1000000, 1200000}, {1200000, 1000000}} {
+		c := controller{}
+		if !c.acceptWakeLocked(micWake{wakeHotword, order[0]}, false) ||
+			c.acceptWakeLocked(micWake{wakeHotword, order[1]}, true) {
+			t.Fatalf("duplicate hardware wake accepted: %v", order)
+		}
+		if !c.acceptWakeLocked(micWake{wakeHotword, 3000000}, true) {
+			t.Fatal("later real wake was suppressed")
+		}
 	}
 }
