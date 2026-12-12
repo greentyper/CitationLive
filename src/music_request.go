@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -231,7 +232,20 @@ func musicMatches(request M, result M) bool {
 			return result["backend"] == "spotify_api" && result["ok"] == true &&
 				(result["spotify_generic_source"] == "DJ" || result["spotify_generic_source"] == "daylist")
 		}
-		return result["backend"] == "spotify_api" && result["selected_uri"] == request["spotify_uri"] && result["ok"] == true
+		selected, _ := result["selected_uri"].(string)
+		if result["backend"] != "spotify_api" || result["ok"] != true || selected == "" {
+			return false
+		}
+		if candidates, _ := request["spotify_search_uris"].([]string); len(candidates) > 0 {
+			// Album playback starts on a different track than the search preview.
+			if request["music_type"] == "album" {
+				preview, _ := result["preview_uri"].(string)
+				album, _ := result["album_uri"].(string)
+				return preview != "" && slices.Contains(candidates, preview) && strings.HasPrefix(album, "spotify:album:")
+			}
+			return slices.Contains(candidates, selected)
+		}
+		return selected == request["spotify_uri"]
 	}
 	track, _ := request["requested_track"].(string)
 	if request["music_type"] != "track" && request["music_type"] != nil {

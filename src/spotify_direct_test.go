@@ -241,10 +241,14 @@ func TestSpotifySearchWaitsForRequestedAlbumContext(t *testing.T) {
 		URI: "spotify:track:preview", Name: "Preview", AlbumURI: "spotify:album:requested", AlbumName: "Requested",
 	}
 	actions, albumPolls := mockSpotifySearch(t, track, true)
-	selection := M{"music_type": "album", "requested_track": "Requested"}
+	selection := M{"music_type": "album", "requested_track": "Requested", "backend": "spotify_api",
+		"spotify_uri": track.URI, "spotify_search_uris": []string{track.URI}}
 	got := playSpotifySearch(context.Background(), selection, []string{track.URI})
 	if got["ok"] != true || got["selected_uri"] != "spotify:track:album-first" || *albumPolls != 2 {
 		t.Fatalf("expected confirmed album playback, got %v after %d album polls", got, *albumPolls)
+	}
+	if !musicMatches(selection, got) {
+		t.Errorf("confirmed album rejected by session: %v", got)
 	}
 	if got := strings.Join(*actions, ","); got != "mute,play:spotify:track:preview,play:spotify:album:requested,unmute" {
 		t.Fatalf("unexpected album calls: %s", got)
@@ -328,5 +332,45 @@ func TestMoodPlaylistUsesARealLibraryContext(t *testing.T) {
 	}
 	if got := matchSpotifyMoodPlaylist("музыка на свадьбу", "wedding", library); got != nil {
 		t.Fatalf("selected unrelated playlist %v", got)
+	}
+}
+
+func TestSpotifySearchMatchesConfirmedCandidate(t *testing.T) {
+	request := M{"backend": "spotify_api", "music_type": "track", "spotify_uri": "spotify:track:first",
+		"spotify_search_uris": []string{"spotify:track:first", "spotify:track:second"}}
+	result := M{"backend": "spotify_api", "ok": true, "selected_uri": "spotify:track:second"}
+	if !musicMatches(request, result) {
+		t.Error("second candidate rejected")
+	}
+	result["selected_uri"] = "spotify:track:unrelated"
+	if musicMatches(request, result) {
+		t.Error("unrelated track accepted")
+	}
+	if musicMatches(M{"backend": "spotify_api"}, M{"ok": true, "backend": "spotify_api"}) {
+		t.Error("missing URIs accepted")
+	}
+}
+
+func TestWaitMusicLaunchCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	launch := make(chan M, 1)
+	if _, active := waitMusicLaunch(ctx, &launch); active || launch == nil {
+		t.Fatal("late result must remain available for cleanup")
+	}
+	launch <- M{"ok": true}
+	if result, active := waitMusicLaunch(context.Background(), &launch); !active || result["ok"] != true || launch != nil {
+		t.Fatal("confirmed result must be consumed once")
+	}
+}
+
+func TestAnnouncementToolResponses(t *testing.T) {
+	event := M{"toolCall": M{"functionCalls": []any{
+		M{"name": "play_music", "id": "play"}, M{"name": "set_volume", "id": "volume"},
+	}}}
+	got := announcementToolResponses(event, "Playing")
+	if len(got) != 2 || got[0]["id"] != "play" || got[0]["response"].(M)["announcement"] != "Playing" ||
+		got[1]["id"] != "volume" || got[1]["response"].(M)["ok"] != false {
+		t.Fatalf("unexpected replies: %v", got)
 	}
 }

@@ -1772,8 +1772,11 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wakeUs 
 							if ctx.Err() != nil {
 								return
 							}
-							result := <-musicLaunch
-							musicSelection, musicLaunch = nil, nil
+							result, active := waitMusicLaunch(ctx, &musicLaunch)
+							if !active {
+								return
+							}
+							musicSelection = nil
 							musicStarted = result["ok"] == true
 							log.Println("Spotify launch result", result["status"], result["ok"], result["error"])
 							return
@@ -1884,8 +1887,10 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wakeUs 
 						return
 					}
 					c.setPhase("launching_music")
-					result := <-musicLaunch
-					musicLaunch = nil
+					result, active := waitMusicLaunch(ctx, &musicLaunch)
+					if !active {
+						return
+					}
 					if result["ok"] == true && !musicMatches(selection, result) {
 						_, _ = wampCall("com.harman.gva.pause")
 						result = M{"ok": false, "status": "wrong_track_rejected", "error": "Spotify запустил другой трек."}
@@ -1946,8 +1951,10 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wakeUs 
 					musicSelection = nil
 					c.setPhase("launching_music")
 					announcementDone := monotonicMicros()
-					result := <-musicLaunch
-					musicLaunch = nil
+					result, active := waitMusicLaunch(ctx, &musicLaunch)
+					if !active {
+						return
+					}
 					if result["ok"] == true && !musicMatches(selection, result) {
 						_, _ = wampCall("com.harman.gva.pause")
 						result = M{"ok": false, "status": "wrong_track_rejected", "error": "Spotify запустил другой трек."}

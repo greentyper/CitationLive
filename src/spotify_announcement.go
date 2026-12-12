@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/base64"
 	"log"
 	"strings"
@@ -32,6 +33,14 @@ func (s *session) speakSpotifyAnnouncement(selection M) {
 			log.Println("Spotify Live announcement ended:", clean(err))
 			return
 		}
+		// A quick play command can race a model tool call for the same
+		// request. Resolve it without starting another playback operation.
+		if responses := announcementToolResponses(event, text); len(responses) > 0 {
+			if err := s.send(M{"toolResponse": M{"functionResponses": responses}}); err != nil {
+				log.Println("Spotify announcement tool response:", clean(err))
+				return
+			}
+		}
 		content, _ := event["serverContent"].(map[string]any)
 		output, _ := content["outputTranscription"].(map[string]any)
 		if part, ok := output["text"].(string); ok {
@@ -58,4 +67,41 @@ func (s *session) speakSpotifyAnnouncement(selection M) {
 			return
 		}
 	}
+}
+
+// Leave the channel to session cleanup on cancellation so it can pause
+// playback if the receiver acknowledges the launch after the user stops.
+func waitMusicLaunch(ctx context.Context, launch *chan M) (M, bool) {
+	select {
+	case <-ctx.Done():
+		return nil, false
+	case result := <-*launch:
+		*launch = nil
+		if ctx.Err() != nil {
+			if result["ok"] == true {
+				_, _ = wampCall("com.harman.gva.pause")
+			}
+			return nil, false
+		}
+		return result, true
+	}
+}
+
+func announcementToolResponses(event M, text string) []M {
+	call, _ := event["toolCall"].(M)
+	functions, _ := call["functionCalls"].([]any)
+	var responses []M
+	for _, item := range functions {
+		f, _ := item.(M)
+		name, _ := f["name"].(string)
+		if name == "" {
+			continue
+		}
+		response := M{"ok": false, "error": "Только озвучь подтверждение Spotify."}
+		if name == "play_music" {
+			response = M{"ok": true, "status": "ready_to_play", "announcement": text}
+		}
+		responses = append(responses, M{"id": f["id"], "name": name, "response": response})
+	}
+	return responses
 }

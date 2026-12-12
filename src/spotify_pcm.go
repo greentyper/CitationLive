@@ -104,6 +104,15 @@ func playSpotifyNative(ctx context.Context, selection M, device, uri, kind strin
 	}
 	defer func() {
 		if result["ok"] == true {
+			if _, search := selection["spotify_search_uris"].([]string); search {
+				// The first candidate is provisional. Save the verified context
+				// without mutating the selection shared with the Live session.
+				confirmed := result["selected_uri"]
+				if kind == "album" {
+					confirmed = result["album_uri"]
+				}
+				selection = M{"context_name": selection["context_name"], "context_type": kind, "context_uri": confirmed}
+			}
 			directSpotify.setPlaybackContext(selection)
 		}
 	}()
@@ -267,8 +276,8 @@ func playSpotifySearch(ctx context.Context, selection M, candidates []string) (r
 			log.Printf("spotify search rejected: uri=%s ok=%v name=%q artists=%v", candidates[i], ok, status.Track.Name, status.Track.ArtistNames)
 			continue
 		}
+		albumURI := status.Track.AlbumURI
 		if kind == "album" {
-			albumURI := status.Track.AlbumURI
 			if !strings.HasPrefix(albumURI, "spotify:album:") {
 				continue
 			}
@@ -287,8 +296,12 @@ func playSpotifySearch(ctx context.Context, selection M, candidates []string) (r
 		if err := unmute(); err != nil {
 			return M{"ok": false, "error": "Не удалось вернуть звук после запуска Spotify."}
 		}
-		return M{"ok": true, "status": "playing", "backend": "spotify_api", "title": playback.Title,
+		result = M{"ok": true, "status": "playing", "backend": "spotify_api", "title": playback.Title,
 			"artist": playback.Artist, "selected_uri": status.Track.URI, "shuffle": false}
+		if kind == "album" {
+			result["preview_uri"], result["album_uri"] = uri, albumURI
+		}
+		return result
 	}
 	if !sawTrack {
 		return M{"ok": false, "error": "Проигрыватель Spotify не ответил. Повторите команду."}
