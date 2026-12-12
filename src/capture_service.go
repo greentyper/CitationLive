@@ -21,6 +21,9 @@ func captureHealth() M {
 		"running": false, "worker_running": w.running, "connected": w.connected,
 		"backend": cfg.MicrophoneBackend, "frames_read": w.framesRead, "muted": w.muted,
 		"read_errors": w.readErrors, "frame_gaps": w.frameGaps, "subscriber_drops": w.droppedFrames,
+		"repeated_frames": w.repeatedFrames, "reversed_frames": w.reversedFrames,
+		"future_frames": w.futureFrames, "forward_gaps": w.forwardGaps,
+		"max_gap_delta_us": w.maxFrameDeltaUs,
 	}
 	if ring := w.ring; ring != nil {
 		ring.mu.RLock()

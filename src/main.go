@@ -1768,8 +1768,10 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wake mi
 				if strings.TrimSpace(text) != "" {
 					echoTranscript := isLikelyAssistantEcho(inputText, lastAssistantOutput)
 					log.Printf("Gemini input transcript: %q", inputText)
-					if echoTranscript {
-						log.Printf("Ignoring assistant echo transcript: %q", inputText)
+					wasAccepted := requestGuard.allowResponse()
+					accepted := !echoTranscript && requestGuard.acceptTranscript(inputText)
+					if echoTranscript || (wasAccepted && !accepted) {
+						log.Printf("Ignoring assistant echo or incomplete request: %q", inputText)
 						// A partial transcript may have looked like a new request
 						// before enough words arrived to identify the echo.
 						requestGuard.rejectEcho()
@@ -1778,7 +1780,7 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wake mi
 					}
 					// Native capture/VAD evidence is diagnostic only. A quiet or
 					// immediate command must not lose its valid input transcript.
-					if !echoTranscript && requestGuard.acceptTranscript(inputText) {
+					if accepted {
 						meaningfulInput.Store(true)
 						lastMeaningfulAt.Store(time.Now().UnixNano())
 						if !nativeInputActive.Load() && !replyAudioSinceInput && !awaitingToolResponse.Load() {

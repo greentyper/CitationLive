@@ -260,51 +260,54 @@ func onlyEchoArtifacts(s string) bool {
 }
 
 func normalizedSpeechWords(text string) []string {
-	lower := strings.ToLower(text)
-	for _, wake := range languageWakePhrases {
-		lower = strings.ReplaceAll(lower, wake, " ")
+	spaced, _, ok := requestText(text)
+	if ok {
+		return strings.Fields(spaced)
 	}
-	folded := make([]rune, 0, len(lower))
-	for _, r := range lower {
-		r = foldLatinAccents(r)
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			folded = append(folded, r)
-		} else {
-			folded = append(folded, ' ')
-		}
-	}
-	return strings.Fields(string(folded))
+	// A foreign name in the reply must not disable echo detection.
+	return strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
 }
 
-// isLikelyAssistantEcho suppresses a transcript that closely matches the last
-// assistant reply. This catches the Russian echo case ("Слушаю вас") that the
-// Spanish artifact list cannot.
+// A short echo must occur as a phrase. Unordered overlap also matches
+// corrections ("на 15 минут" after "на 10 минут?") and repeated answers.
+// For longer transcripts tolerate one omitted word in the assistant audio,
+// but never ignore a new word, number or negation from the user.
 func isLikelyAssistantEcho(input, lastOutput string) bool {
 	if strings.TrimSpace(lastOutput) == "" {
 		return false
 	}
-	inputWords := normalizedSpeechWords(input)
-	if len(inputWords) < 2 {
+	words := normalizedSpeechWords(input)
+	if len(words) < 2 {
 		return false
 	}
-	lastWords := normalizedSpeechWords(lastOutput)
-	if len(lastWords) == 0 {
+	last := normalizedSpeechWords(lastOutput)
+	if len(words) < len(last) && strings.HasSuffix(strings.TrimSpace(lastOutput), "?") && conversationDonePhrase(strings.Join(words, " ")) {
 		return false
 	}
-	lastSet := make(map[string]bool, len(lastWords))
-	for _, word := range lastWords {
-		lastSet[word] = true
-	}
-	matches := 0
-	for _, word := range inputWords {
-		if lastSet[word] {
-			matches++
+	for start := 0; start+len(words) <= len(last); start++ {
+		if last[start] != words[0] {
+			continue
+		}
+		window := last[start : start+len(words)]
+		if slices.Equal(words, window) {
+			return true
+		}
+		if len(words) < 5 || start+len(words) >= len(last) {
+			continue
+		}
+		// Skip the first mismatching output token, then require an exact suffix.
+		for i, w := range words {
+			if w != window[i] {
+				if slices.Equal(words[i:], last[start+i+1:start+len(words)+1]) {
+					return true
+				}
+				break
+			}
 		}
 	}
-	if matches < 2 {
-		return false
-	}
-	return matches*10 >= len(inputWords)*6
+	return false
 }
 
 // At 24kHz/S16 mono, four seconds are 192000 bytes. Audio that arrives before
@@ -320,9 +323,7 @@ type wakeRequestGuard struct {
 
 // Pass the complete accumulated INPUT transcript, never model output text.
 func (g *wakeRequestGuard) acceptTranscript(text string) bool {
-	if hasMeaningfulUserRequest(text) {
-		g.meaningful = true
-	}
+	g.meaningful = hasMeaningfulUserRequest(text)
 	return g.allowResponse()
 }
 

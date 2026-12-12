@@ -177,23 +177,28 @@ func (r *AudioRingBuffer) GetPreRollFrames(args ...any) []captureFrame {
 }
 
 type persistentCaptureWorker struct {
-	mu             sync.Mutex
-	muted          bool
-	resumeUs       int64
-	subscriberStop chan struct{}
-	ring           *AudioRingBuffer
-	subscribers    map[uint64]chan captureFrame
-	nextSubID      uint64
-	framesRead     uint64
-	readErrors     uint64
-	droppedFrames  uint64
-	frameGaps      uint64
-	lastFrameUs    int64
-	source         *nativeCapture
-	running        bool
-	connected      bool
-	stopChan       chan struct{}
-	stoppedChan    chan struct{}
+	mu              sync.Mutex
+	muted           bool
+	resumeUs        int64
+	subscriberStop  chan struct{}
+	ring            *AudioRingBuffer
+	subscribers     map[uint64]chan captureFrame
+	nextSubID       uint64
+	framesRead      uint64
+	readErrors      uint64
+	droppedFrames   uint64
+	frameGaps       uint64
+	repeatedFrames  uint64
+	reversedFrames  uint64
+	futureFrames    uint64
+	forwardGaps     uint64
+	maxFrameDeltaUs int64
+	lastFrameUs     int64
+	source          *nativeCapture
+	running         bool
+	connected       bool
+	stopChan        chan struct{}
+	stoppedChan     chan struct{}
 }
 
 var globalCaptureWorker = &persistentCaptureWorker{
@@ -337,11 +342,21 @@ func (w *persistentCaptureWorker) publish(data []byte, ts int64) {
 	// Capture timestamps use the device monotonic clock across reconnects.
 	// Replayed packets must not refresh health or reach a new wake.
 	if ts <= w.lastFrameUs || ts > monotonicMicros()+100000 {
+		switch {
+		case ts == w.lastFrameUs:
+			w.repeatedFrames++
+		case ts < w.lastFrameUs:
+			w.reversedFrames++
+		default:
+			w.futureFrames++
+		}
 		w.frameGaps++
 		return
 	}
 	if w.lastFrameUs > 0 && ts-w.lastFrameUs > captureContinuityUs {
 		w.frameGaps++
+		w.forwardGaps++
+		w.maxFrameDeltaUs = max(w.maxFrameDeltaUs, ts-w.lastFrameUs)
 		if ts-w.lastFrameUs >= captureEndpointUs {
 			w.ring.FlushPreWake()
 		}

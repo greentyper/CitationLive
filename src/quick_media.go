@@ -78,7 +78,7 @@ func standalonePlayCommand(text string) bool {
 func conversationDonePhrase(phrase string) bool {
 	phrase = strings.TrimPrefix(phrase, "ну ")
 	switch phrase {
-	case "спасибо", "спасибо хватит", "спасибо не надо", "не надо", "мне не надо", "не нужно", "мне не нужно", "не надо спасибо", "не нужно спасибо", "отбой", "больше ничего", "ничего больше", "ничего не надо", "все спасибо", "всё спасибо", "отбой спасибо", "ладно хватит", "не стоит", "ничего",
+	case "нет спасибо", "спасибо", "спасибо хватит", "спасибо не надо", "не надо", "мне не надо", "не нужно", "мне не нужно", "не надо спасибо", "не нужно спасибо", "отбой", "больше ничего", "ничего больше", "ничего не надо", "все спасибо", "всё спасибо", "отбой спасибо", "ладно хватит", "не стоит", "ничего",
 		"thanks", "thank you", "that s all", "that is all", "nothing else", "no more help", "no thanks", "no thank you", "no need", "nevermind", "never mind",
 		"camolci", "camolchi", "zamolchi", "hvatit", "spasibo", "vse spasibo", "vse":
 		return true
@@ -93,13 +93,18 @@ func conversationDone(text string) bool {
 	parts := strings.FieldsFunc(text, func(r rune) bool {
 		return r == '.' || r == '!' || r == '?' || r == '\n'
 	})
-	if len(parts) > 1 {
-		last := controlPhrase(parts[len(parts)-1])
-		if conversationDonePhrase(last) {
-			return true
+	// A trailing "Спасибо!" must not cancel the request before it.
+	// Keep compound goodbyes such as "Thanks. No more help."
+	if len(parts) < 2 {
+		return false
+	}
+	for _, part := range parts {
+		phrase := controlPhrase(part)
+		if phrase != "" && !conversationDonePhrase(phrase) {
+			return false
 		}
 	}
-	return false
+	return conversationDonePhrase(controlPhrase(parts[len(parts)-1]))
 }
 
 // Transcription is incremental. "Останови" can still become "останови

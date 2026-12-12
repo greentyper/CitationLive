@@ -668,6 +668,9 @@ func TestMicrophoneNoDuplicateOrReplayedAudio(t *testing.T) {
 		t.Fatal("duplicate or backwards capture data entered live audio and history")
 	}
 	w.publish(voiceFixture(20), 2020000)
+	if w.repeatedFrames != 1 || w.reversedFrames != 1 || w.futureFrames != 1 || w.forwardGaps != 1 || w.frameGaps != 4 || w.maxFrameDeltaUs != 1000000 {
+		t.Fatal("capture diagnostics conflated duplicate, reversed, future and missing frames")
+	}
 	if w.ring.count != 1 {
 		t.Fatal("old utterance survived a full endpoint gap")
 	}
@@ -709,5 +712,58 @@ func TestMicrophoneRawGainLimitsBothEndsOfRamp(t *testing.T) {
 	start, end = limitedMicGain(end, 6, 300)
 	if start >= 1 || end != 6 {
 		t.Fatal("quiet audio did not ramp back to configured gain")
+	}
+}
+
+func TestMicrophoneDistinctFollowUpIsNotEcho(t *testing.T) {
+	for _, pair := range [][2]string{
+		{"Нет, не включай музыку", "Включай музыку или нет?"},
+		{"На 15 минут", "На 10 минут?"},
+		{"Да, да", "Скажите да или нет"},
+		{"А завтра в Москве?", "Сегодня в Москве дождь, завтра в Омске снег."},
+		{"Play jazz", "Jazz is ready. Should I play it?"},
+		{"Не надо", "Надо или не надо смотреть?"},
+	} {
+		if isLikelyAssistantEcho(pair[0], pair[1]) {
+			t.Errorf("suppressed %q after %q", pair[0], pair[1])
+		}
+	}
+}
+
+func TestMicrophoneEchoKeepsWordOrderAndNormalizesWake(t *testing.T) {
+	for _, pair := range [][2]string{
+		{"Слушаю вас", "Я слушаю вас."},
+		{"Окей, Гугл, все еще слушаю", "Всё ещё слушаю."},
+		{"Я могу помочь вам завтра", "Я могу ещё помочь вам завтра."},
+	} {
+		if !isLikelyAssistantEcho(pair[0], pair[1]) {
+			t.Errorf("missed echo %q", pair[0])
+		}
+	}
+}
+
+func TestMicrophoneRequestBeforeThanks(t *testing.T) {
+	for _, phrase := range []string{"Сколько времени? Спасибо!", "Какая погода завтра? Спасибо.", "Set a timer. Thank you."} {
+		if conversationDone(phrase) {
+			t.Errorf("discarded request %q", phrase)
+		}
+	}
+	for _, phrase := range []string{"Нет. Спасибо.", "Всё! Спасибо!", "Thanks. No more help."} {
+		if !conversationDone(phrase) {
+			t.Errorf("missed goodbye %q", phrase)
+		}
+	}
+}
+
+func TestMicrophoneCompletedArtifactRevokesPartialWord(t *testing.T) {
+	var g wakeRequestGuard
+	if !g.acceptTranscript("Слу") {
+		t.Fatal("expected a plausible partial word")
+	}
+	if g.acceptTranscript("Слушаю") || g.allowResponse() {
+		t.Fatal("assistant cue kept authorization from a partial word")
+	}
+	if !g.acceptTranscript("Слушаю новости, какая погода?") {
+		t.Fatal("lost subsequent real request")
 	}
 }
