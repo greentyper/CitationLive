@@ -907,6 +907,7 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wakeUs 
 	var lastReplyAudioAt atomic.Int64
 	var nativeInputRevision atomic.Uint64
 	var nativeInputActive atomic.Bool
+	var lastMicReadUs atomic.Int64
 	var meaningfulInput atomic.Bool
 	// nativeAllowStart disarms the native VAD gate between turns. Noise must
 	// not be able to open a new turn on its own; only a wake boundary or an
@@ -939,7 +940,6 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wakeUs 
 						continue
 					}
 					followUpUntil.Store(time.Now().Add(window).UnixNano())
-					markFollowupGate(window)
 					c.setPhase("listening")
 					nativeAllowStart.Store(true)
 					log.Printf("Follow-up window armed after echo guard (%s)", delay)
@@ -1022,7 +1022,12 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wakeUs 
 			case <-ctx.Done():
 				return
 			case <-timer.C:
-				if deadline := finalReplyDeadline.Load(); deadline != 0 && time.Now().UnixNano() >= deadline {
+				if nativeInputActive.Load() && monotonicMicros()-lastMicReadUs.Load() > 8000000 {
+					log.Println("Microphone stream stalled during speech; closing session")
+					cancel()
+					return
+				}
+				if deadline := finalReplyDeadline.Load(); deadline != 0 && !nativeInputActive.Load() && time.Now().UnixNano() >= deadline {
 					log.Println("Final reply did not arrive before deadline; closing session")
 					cancel()
 					return
@@ -1109,6 +1114,7 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wakeUs 
 			// VAD evidence alone is noise-sensitive and must not extend the
 			// session.
 			if meaningfulInput.Load() {
+				finalReplyDeadline.CompareAndSwap(0, time.Now().Add(9*time.Second).UnixNano())
 				s.touchActivity()
 				if c.currentPhase() == "listening" {
 					c.setPhase("thinking")
@@ -1156,7 +1162,7 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wakeUs 
 		}
 		wakeBoundaryPassed := false
 		preRollStarted := false
-		wasInEchoGuard := false
+		var followPrefix followUpPrefix
 		followUpEchoRecoveries := 0
 		for {
 			frame, timestamp, err := mic.read()
@@ -1168,12 +1174,12 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wakeUs 
 			}
 			phase := c.currentPhase()
 			nowUs := monotonicMicros()
+			lastMicReadUs.Store(nowUs)
 			// A follow-up window is a bounded permission to open a new turn.
 			// Once it expires, disarm the gate until the next wake.
 			if until := followUpUntil.Load(); until != 0 && time.Now().UnixNano() > until && !nativeInputActive.Load() {
 				nativeAllowStart.Store(false)
 				followUpUntil.Store(0)
-				clearFollowupGate()
 				log.Println("Follow-up window expired; disarming microphone")
 			}
 			// Do not shorten a guard here: finishPlayer sets the post-reply
@@ -1181,19 +1187,6 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wakeUs 
 			// still "speaking". Playback itself extends the guard in play().
 			guardUntil := s.echoGuardUntil.Load()
 			inEchoGuard := nowUs < guardUntil || (timestamp > 0 && timestamp < guardUntil)
-			if activityGate != nil && wasInEchoGuard && !inEchoGuard && nativeAllowStart.Load() && followUpUntil.Load() != 0 && !activityGate.active {
-				// The user often starts the follow-up while the assistant's
-				// room tail is still inside the echo guard. The pre-roll was
-				// collected during the guard; recover it instead of losing the
-				// first word.
-				if activityGate.preRollHasVoice(activityPreRoll, 16) {
-					activityGate.forceStart()
-					preRollStarted = true
-					followUpEchoRecoveries++
-					log.Println("Follow-up speech recovered from echo-guard pre-roll")
-				}
-			}
-			wasInEchoGuard = inEchoGuard
 			// Wake/random cue audio is played outside session.play. Buffered
 			// pre-roll is processed after the cue has already finished, so use
 			// its timestamp window rather than a short real-time flag.
@@ -1232,6 +1225,11 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wakeUs 
 			}
 			var activity nativeActivityEvent
 			if activityGate != nil {
+				gap := activityGate.captureGap(timestamp)
+				if gap {
+					activityPreRoll = nil
+					followPrefix = followUpPrefix{}
+				}
 				if !wakeBoundaryPassed && (wakeBoundaryUs == 0 || timestamp >= wakeBoundaryUs) {
 					wakeBoundaryPassed = true
 					activityGate.markWakeBoundary()
@@ -1269,6 +1267,25 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wakeUs 
 				// Re-arm only from session policy: the wake boundary or an
 				// explicit follow-up question.
 				activityGate.allowStart = nativeAllowStart.Load()
+				activityGate.followup = followUpUntil.Load() > time.Now().UnixNano()
+				// Buffer only after the actual playback guard, while the
+				// follow-up timer is waiting to arm the listening phase.
+				switch {
+				case !activityGate.followup || inEchoGuard || cueOverlap || nativeAwaitingResult.Load() || activityGate.active:
+					followPrefix = followUpPrefix{}
+				case !activityGate.allowStart:
+					followPrefix.push(filtered, timestamp, guardUntil)
+				case listening && len(followPrefix.frames) > 0:
+					activityPreRoll = followPrefix.take(timestamp, guardUntil)
+					if activityGate.resumeFollowUp(activityPreRoll) {
+						preRollStarted = true
+						followUpEchoRecoveries++
+					}
+				}
+				if gap && activityGate.active {
+					// Use the normal end path to flush the last partial batch.
+					activityPhase = "capture-gap"
+				}
 				activity = activityGate.observeWithWakeCue(filtered, activityPhase, cueOverlap)
 				if preRollStarted {
 					if !activity.end {
@@ -1487,12 +1504,12 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wakeUs 
 					meaningfulInput.Store(false)
 					nativeInputRevision.Add(1)
 					nativeInputActive.Store(true)
+					finalReplyDeadline.Store(0)
 					// A short follow-up word can start just before the window
 					// expires. Extend it while the user is speaking so the tail
 					// is not cut off.
 					if until := followUpUntil.Load(); until != 0 {
 						followUpUntil.CompareAndSwap(until, max(until, time.Now().Add(2*time.Second).UnixNano()))
-						markFollowupGate(2 * time.Second)
 						log.Println("Follow-up speech start; extending follow-up window")
 					}
 					// A gate start is not proof of human speech. postWakeSpeech
@@ -1705,7 +1722,7 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wakeUs 
 					if !echoTranscript && requestGuard.acceptTranscript(inputText) {
 						meaningfulInput.Store(true)
 						lastMeaningfulAt.Store(time.Now().UnixNano())
-						if !replyAudioSinceInput && !awaitingToolResponse.Load() {
+						if !nativeInputActive.Load() && !replyAudioSinceInput && !awaitingToolResponse.Load() {
 							finalReplyDeadline.CompareAndSwap(0, time.Now().Add(9*time.Second).UnixNano())
 						}
 						s.touchActivity()
@@ -2026,7 +2043,6 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wakeUs 
 								log.Println("Mic reopen rate limited; closing follow-up window")
 								nativeAllowStart.Store(false)
 								followUpUntil.Store(0)
-								clearFollowupGate()
 							} else {
 								followUpWindow := 6 * time.Second
 								if musicAtWake {
@@ -2075,7 +2091,6 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wakeUs 
 				awaitingToolResponse.Store(true)
 				nativeAllowStart.Store(false)
 				followUpUntil.Store(0)
-				clearFollowupGate()
 				finalReplyDeadline.Store(0)
 				// A short progress announcement precedes the lookup, not the
 				// final answer. Drain it and leave speaking state while the tool

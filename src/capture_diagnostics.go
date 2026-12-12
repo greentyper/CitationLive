@@ -20,6 +20,7 @@ type nativeCapture struct {
 	output           io.ReadCloser
 	frames           chan captureFrame
 	bufferStop       chan struct{}
+	workerStop       <-chan struct{}
 	stopOnce         sync.Once
 	subID            uint64
 	isSub            bool
@@ -176,15 +177,20 @@ func (r *AudioRingBuffer) GetPreRollFrames(args ...any) []captureFrame {
 }
 
 type persistentCaptureWorker struct {
-	mu          sync.Mutex
-	ring        *AudioRingBuffer
-	subscribers map[uint64]chan captureFrame
-	nextSubID   uint64
-	source      *nativeCapture
-	running     bool
-	connected   bool
-	stopChan    chan struct{}
-	stoppedChan chan struct{}
+	mu            sync.Mutex
+	ring          *AudioRingBuffer
+	subscribers   map[uint64]chan captureFrame
+	nextSubID     uint64
+	framesRead    uint64
+	readErrors    uint64
+	droppedFrames uint64
+	frameGaps     uint64
+	lastFrameUs   int64
+	source        *nativeCapture
+	running       bool
+	connected     bool
+	stopChan      chan struct{}
+	stoppedChan   chan struct{}
 }
 
 var globalCaptureWorker = &persistentCaptureWorker{
@@ -202,6 +208,9 @@ func (w *persistentCaptureWorker) subscribe(preRollChunks int) (*nativeCapture, 
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
+	if !w.running {
+		return nil, io.EOF
+	}
 	framesCh := make(chan captureFrame, 1600)
 	bufferStop := make(chan struct{})
 
@@ -220,6 +229,7 @@ func (w *persistentCaptureWorker) subscribe(preRollChunks int) (*nativeCapture, 
 	return &nativeCapture{
 		frames:     framesCh,
 		bufferStop: bufferStop,
+		workerStop: w.stopChan,
 		subID:      subID,
 		isSub:      true,
 		worker:     w,
@@ -232,8 +242,9 @@ func (w *persistentCaptureWorker) subscribeAtWakeBoundary() (*nativeCapture, err
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	// Zero frames preceding the wake-word are placed into framesCh.
-	// Flush any pre-wake audio collected prior to the wake-word trigger.
+	if !w.running {
+		return nil, io.EOF
+	}
 	if w.ring != nil {
 		w.ring.FlushPreWake()
 	}
@@ -248,6 +259,7 @@ func (w *persistentCaptureWorker) subscribeAtWakeBoundary() (*nativeCapture, err
 	return &nativeCapture{
 		frames:     framesCh,
 		bufferStop: bufferStop,
+		workerStop: w.stopChan,
 		subID:      subID,
 		isSub:      true,
 		worker:     w,
@@ -292,6 +304,7 @@ func stopPersistentCapture() {
 	globalCaptureWorker.running = false
 	globalCaptureWorker.connected = false
 	close(globalCaptureWorker.stopChan)
+	clear(globalCaptureWorker.subscribers)
 	stopped := globalCaptureWorker.stoppedChan
 	source := globalCaptureWorker.source
 	globalCaptureWorker.mu.Unlock()
@@ -302,6 +315,30 @@ func stopPersistentCapture() {
 	select {
 	case <-stopped:
 	case <-time.After(1 * time.Second):
+	}
+}
+
+// Keep the ring snapshot and live delivery under the same lock.
+func (w *persistentCaptureWorker) publish(data []byte, ts int64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.running {
+		return
+	}
+	if w.lastFrameUs > 0 && (ts <= w.lastFrameUs || ts-w.lastFrameUs > 50000) {
+		w.frameGaps++
+	}
+	w.lastFrameUs = ts
+	w.framesRead++
+	w.connected = true
+	w.ring.WriteFrame(data, ts)
+	for _, sub := range w.subscribers {
+		select {
+		case sub <- captureFrame{data: data, timestamp: ts}:
+		default:
+			// A stalled subscriber must not block capture.
+			w.droppedFrames++
+		}
 	}
 }
 
@@ -348,21 +385,13 @@ func (w *persistentCaptureWorker) run(stop <-chan struct{}, stopped chan<- struc
 				}
 				break
 			}
-			// Keep snapshot and live delivery under the same lock.
-			w.mu.Lock()
-			w.connected = w.running
-			w.ring.WriteFrame(data, ts)
-			for _, sub := range w.subscribers {
-				select {
-				case sub <- captureFrame{data: data, timestamp: ts}:
-				default:
-					// A stalled subscriber must not block capture.
-				}
-			}
-			w.mu.Unlock()
+			w.publish(data, ts)
 		}
 		w.mu.Lock()
 		w.source = nil
+		if w.running {
+			w.readErrors++
+		}
 		w.connected = false
 		w.ring.FlushPreWake()
 		w.mu.Unlock()
@@ -411,6 +440,8 @@ func openSessionAtWakeBoundary(ctx ...context.Context) (chan []byte, error) {
 			case <-cancelChan:
 				return
 			case <-sub.bufferStop:
+				return
+			case <-sub.workerStop:
 				return
 			}
 		}
@@ -495,7 +526,18 @@ func (c *nativeCapture) read() ([]byte, int64, error) {
 		select {
 		case <-c.bufferStop:
 			return nil, 0, io.EOF
+		case <-c.workerStop:
+			return nil, 0, io.EOF
 		case f, ok := <-c.frames:
+			// A buffered frame and cancellation can both be ready. Never
+			// pass queued speech to the uploader once the mic has closed.
+			select {
+			case <-c.bufferStop:
+				return nil, 0, io.EOF
+			case <-c.workerStop:
+				return nil, 0, io.EOF
+			default:
+			}
 			if !ok {
 				return nil, 0, io.EOF
 			}

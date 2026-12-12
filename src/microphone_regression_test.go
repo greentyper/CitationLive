@@ -198,3 +198,163 @@ func TestMicrophoneSayRequestDoesNotAuthorizeBroadcast(t *testing.T) {
 		}
 	}
 }
+
+func TestMicrophoneResumedWordAtEndpointStaysInTurn(t *testing.T) {
+	for silence := 64; silence < 70; silence++ {
+		g := newNativeActivityGate()
+		for i := 0; i < 30; i++ {
+			g.observe(voiceFixture(40), "listening")
+		}
+		for i := 0; i < silence; i++ {
+			g.observe(voiceFixture(0), "listening")
+		}
+		for i := 0; i < 20; i++ {
+			if g.observe(voiceFixture(18), "listening").end {
+				t.Fatalf("cut speech after a %d ms pause, resumed frame %d", silence*10, i)
+			}
+		}
+		for i := 1; i <= 70; i++ {
+			if got := g.observe(voiceFixture(0), "listening").end; got != (i == 70) {
+				t.Fatalf("bad endpoint after resumed word at %d ms", i*10)
+			}
+		}
+	}
+}
+
+func TestMicrophoneFollowUpRejectsScatteredClicks(t *testing.T) {
+	var frames [][]byte
+	for i := 0; i < 20; i++ {
+		frame := keyboardTransientFixture(40)
+		if i%4 == 0 {
+			frame = voiceFixture(0)
+		}
+		frames = append(frames, frame)
+	}
+	if newNativeActivityGate().preRollHasVoice(frames, 6) {
+		t.Fatal("scattered clicks counted as sustained follow-up speech")
+	}
+}
+
+func TestMicrophoneCloseDiscardsQueuedSpeech(t *testing.T) {
+	w := &persistentCaptureWorker{running: true, subscribers: make(map[uint64]chan captureFrame)}
+	sub, err := w.subscribe(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub.frames <- captureFrame{data: voiceFixture(30)}
+	sub.close()
+	for i := 0; i < 32; i++ {
+		if _, _, err := sub.read(); !errors.Is(err, io.EOF) {
+			t.Fatal("read returned buffered microphone audio after close")
+		}
+	}
+}
+
+func TestMicrophoneShutdownReleasesBlockedSubscribers(t *testing.T) {
+	old := globalCaptureWorker
+	t.Cleanup(func() { globalCaptureWorker = old })
+	w := &persistentCaptureWorker{running: true, subscribers: make(map[uint64]chan captureFrame),
+		stopChan: make(chan struct{}), stoppedChan: make(chan struct{})}
+	globalCaptureWorker = w
+	close(w.stoppedChan)
+	sub, err := w.subscribe(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.close()
+	done := make(chan error, 1)
+	go func() { _, _, err := sub.read(); done <- err }()
+	stopPersistentCapture()
+	select {
+	case err := <-done:
+		if !errors.Is(err, io.EOF) {
+			t.Fatalf("expected EOF, got %v", err)
+		}
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("subscriber blocked after shutdown")
+	}
+}
+
+func TestMicrophoneFollowUpPrefixPreservesOnsetAfterGuard(t *testing.T) {
+	const guard = 1000000
+	for _, count := range []int{3, 6, 10} {
+		var prefix followUpPrefix
+		g := newNativeActivityGate()
+		g.followup = true
+		g.lastPhase = "speaking"
+		for i := -20; i < count; i++ {
+			prefix.push(voiceFixture(12), guard+int64(i)*10000, guard)
+		}
+		frames := prefix.take(guard+int64(count)*10000, guard)
+		if len(frames) != count || len(prefix.frames) != 0 {
+			t.Fatalf("guard leaked or onset lost: %d frames, want %d", len(frames), count)
+		}
+		started := g.resumeFollowUp(frames)
+		if started != (count >= 6) {
+			t.Fatalf("wrong start for %d buffered frames", count)
+		}
+		for i := count; i < 6; i++ {
+			if g.observe(voiceFixture(12), "listening").start != (i == 5) {
+				t.Fatal("onset split across arm boundary")
+			}
+		}
+		if !g.active {
+			t.Fatal("quiet follow-up was dropped")
+		}
+		if newNativeActivityGate().resumeFollowUp(frames) {
+			t.Fatal("follow-up sensitivity leaked into a fresh wake")
+		}
+	}
+}
+
+func TestMicrophoneFollowUpDiscardsStaleOrGuardedAudio(t *testing.T) {
+	for _, test := range []struct{ now, guard int64 }{{1300000, 1000000}, {1110000, 1100000}} {
+		var prefix followUpPrefix
+		for i := int64(0); i < 10; i++ {
+			prefix.push(voiceFixture(40), 1000000+i*10000, 1000000)
+		}
+		if len(prefix.take(test.now, test.guard)) != 0 {
+			t.Fatal("stale follow-up survived a gap or guard extension")
+		}
+	}
+}
+
+func TestMicrophoneReconnectDoesNotJoinWords(t *testing.T) {
+	g := newNativeActivityGate()
+	for i := int64(0); i < 6; i++ {
+		g.captureGap(1000000 + i*10000)
+		g.observe(voiceFixture(20), "listening")
+	}
+	if g.captureGap(1150000) || g.consecutive != 0 {
+		t.Fatal("short gap should reset onset without closing the turn")
+	}
+	for i := int64(0); i < 20; i++ {
+		g.captureGap(1160000 + i*10000)
+		g.observe(voiceFixture(20), "listening")
+	}
+	if !g.captureGap(3000000) || !g.observe(voiceFixture(20), "capture-gap").end || g.active {
+		t.Fatal("reconnect did not close the previous activity")
+	}
+}
+
+func TestMicrophoneHealthCountsGapsAndSlowSubscribers(t *testing.T) {
+	old := globalCaptureWorker
+	t.Cleanup(func() { globalCaptureWorker = old })
+	w := &persistentCaptureWorker{running: true, ring: NewAudioRingBuffer(2),
+		subscribers: map[uint64]chan captureFrame{1: make(chan captureFrame, 1), 2: make(chan captureFrame, 3)}}
+	globalCaptureWorker = w
+	now := monotonicMicros()
+	for _, ts := range []int64{now - 100000, now - 90000, now} {
+		w.publish(voiceFixture(10), ts)
+	}
+	h := captureHealth()
+	if h["running"] != true || h["frames_read"] != uint64(3) || h["frame_gaps"] != uint64(1) ||
+		h["subscriber_drops"] != uint64(2) || len(w.subscribers[2]) != 3 || h["buffered_frames"] != 2 {
+		t.Fatalf("bad stream health: %v", h)
+	}
+	w.running = false
+	w.publish(voiceFixture(20), now+10000)
+	if captureHealth()["running"] == true || w.framesRead != 3 {
+		t.Fatal("late frame revived a stopped microphone")
+	}
+}

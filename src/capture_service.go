@@ -16,20 +16,21 @@ func usingNativeCaptureService() bool { return cfg.MicrophoneBackend == nativeCa
 func captureHealth() M {
 	w := globalCaptureWorker
 	w.mu.Lock()
-	running := w.running
-	connected := w.connected
-	ring := w.ring
-	w.mu.Unlock()
-	out := M{"running": false, "worker_running": running, "connected": connected, "backend": cfg.MicrophoneBackend}
-	if ring != nil {
-		frames := ring.GetPreRollFrames(1)
+	defer w.mu.Unlock()
+	out := M{
+		"running": false, "worker_running": w.running, "connected": w.connected,
+		"backend": cfg.MicrophoneBackend, "frames_read": w.framesRead,
+		"read_errors": w.readErrors, "frame_gaps": w.frameGaps, "subscriber_drops": w.droppedFrames,
+	}
+	if ring := w.ring; ring != nil {
 		ring.mu.RLock()
+		defer ring.mu.RUnlock()
 		out["buffered_frames"] = ring.count
-		ring.mu.RUnlock()
-		if len(frames) > 0 {
-			age := (monotonicMicros() - frames[0].timestamp) / 1000
+		if ring.count > 0 {
+			latest := ring.frames[(ring.head+ring.capacity-1)%ring.capacity]
+			age := (monotonicMicros() - latest.timestamp) / 1000
 			out["latest_frame_age_ms"] = age
-			out["running"] = connected && age >= -100 && age <= 1000
+			out["running"] = w.running && w.connected && age >= -100 && age <= 1000
 		}
 	}
 	return out

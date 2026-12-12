@@ -4,26 +4,7 @@ import (
 	"encoding/binary"
 	"math"
 	"slices"
-	"sync/atomic"
-	"time"
 )
-
-// followupGateUntil makes the local VAD more sensitive while a follow-up
-// window is open. Follow-up phrases are often shorter and quieter than the
-// initial command; the normal room-floor threshold rejected them.
-var followupGateUntil atomic.Int64
-
-func markFollowupGate(d time.Duration) {
-	followupGateUntil.Store(time.Now().Add(d).UnixNano())
-}
-
-func clearFollowupGate() {
-	followupGateUntil.Store(0)
-}
-
-func followupGateActive() bool {
-	return time.Now().UnixNano() < followupGateUntil.Load()
-}
 
 // Detect turn boundaries on already processed native audio. This does not
 // replace AEC/NS: it prevents cloud VAD from splitting wake word + quiet command
@@ -32,11 +13,13 @@ type nativeActivityGate struct {
 	active, started    bool
 	waitingForCommand  bool
 	allowStart         bool
+	followup           bool
 	frames, lastSpeech int
 	minEnd             int
 	quickWakeUntil     int
 	consecutive        int
 	lastPhase          string
+	lastCaptureUs      int64
 	background         []float64
 	threshold          float64
 	noiseFloor         float64
@@ -156,19 +139,75 @@ func (g *nativeActivityGate) lastFeatures() (rms, zcr, low float64) {
 	return g.lastRMS, g.lastZCR, g.lastLow
 }
 
-// preRollHasVoice reports whether the wake pre-roll contains enough voice-like
-// audio to be worth submitting even if the user has already stopped speaking.
-// A short keyboard burst (30-60 ms) can look voice-like per frame; requiring a
-// sustained run keeps a single transient from qualifying the pre-roll.
+// Follow-up audio may arrive after the playback guard but before the
+// listening phase is armed. Keep only the most recent 200 ms of that gap.
+type followUpPrefix struct {
+	frames  [][]byte
+	lastUs  int64
+	guardUs int64
+}
+
+func (p *followUpPrefix) push(frame []byte, timestamp, guardUntil int64) {
+	if timestamp <= 0 || timestamp < guardUntil {
+		*p = followUpPrefix{}
+		return
+	}
+	if guardUntil != p.guardUs || timestamp <= p.lastUs || timestamp-p.lastUs > 50000 {
+		p.frames = nil
+	}
+	p.lastUs, p.guardUs = timestamp, guardUntil
+	p.frames = append(p.frames, frame)
+	if len(p.frames) > 20 {
+		p.frames = p.frames[len(p.frames)-20:]
+	}
+}
+
+func (p *followUpPrefix) take(timestamp, guardUntil int64) [][]byte {
+	frames := p.frames
+	last, guard := p.lastUs, p.guardUs
+	*p = followUpPrefix{}
+	if timestamp <= last || timestamp-last > 50000 || guard != guardUntil {
+		return nil
+	}
+	return frames
+}
+
+// Carry a partially voiced onset across the arm boundary as well as a
+// complete short word. Never treat playback or a previous turn as input.
+func (g *nativeActivityGate) resumeFollowUp(frames [][]byte) bool {
+	if !g.followup || !g.allowStart || g.active || len(frames) == 0 {
+		return false
+	}
+	g.lastPhase = "listening"
+	if g.preRollHasVoice(frames, 6) {
+		g.forceStart()
+		return true
+	}
+	g.consecutive = 0
+	for i := len(frames) - 1; i >= 0; i-- {
+		rms, zcr, low := nativeFrameVoiceFeatures(frames[i])
+		if !g.voiceLikeAt(rms, zcr, low, 5) {
+			break
+		}
+		g.consecutive++
+	}
+	return false
+}
+
 func (g *nativeActivityGate) preRollHasVoice(frames [][]byte, minimum int) bool {
-	voice := 0
+	run := 0
 	for _, frame := range frames {
 		rms, zcr, lowRatio := nativeFrameVoiceFeatures(frame)
-		if g.voiceLikeAt(rms, zcr, lowRatio, 6) {
-			voice++
+		if !g.voiceLikeAt(rms, zcr, lowRatio, 5) {
+			run = 0
+			continue
+		}
+		run++
+		if run >= minimum {
+			return true
 		}
 	}
-	return voice >= minimum
+	return false
 }
 
 // Only a sustained burst close to the hardware wake may open a turn from
@@ -328,6 +367,22 @@ func (g *nativeActivityGate) updateNoiseFloor(rms float64, speech bool) {
 	g.capQuietThreshold()
 }
 
+// A reconnect can leave subscribers waiting with the previous onset or
+// turn still open. Do not join speech across a missing endpoint's worth of
+// audio. A shorter discontinuity only invalidates consecutive-frame counts.
+func (g *nativeActivityGate) captureGap(timestamp int64) bool {
+	last := g.lastCaptureUs
+	g.lastCaptureUs = timestamp
+	if last <= 0 || timestamp <= 0 {
+		return false
+	}
+	delta := timestamp - last
+	if delta <= 0 || delta > 50000 {
+		g.consecutive = 0
+	}
+	return delta < 0 || delta >= 710000
+}
+
 func (g *nativeActivityGate) observe(pcm []byte, phase string) nativeActivityEvent {
 	return g.observeWithWakeCue(pcm, phase, false)
 }
@@ -371,7 +426,7 @@ func (g *nativeActivityGate) observeWithWakeCue(pcm []byte, phase string, cueOve
 		return nativeActivityEvent{}
 	}
 	speechThreshold := g.threshold
-	followup := followupGateActive()
+	followup := g.followup
 	if followup {
 		speechThreshold = math.Min(speechThreshold, 5.0)
 	}
@@ -397,7 +452,10 @@ func (g *nativeActivityGate) observeWithWakeCue(pcm []byte, phase string, cueOve
 		} else {
 			g.consecutive = 0
 		}
-		speechEnded := !g.waitingForCommand && g.frames >= g.minEnd && g.frames-g.lastSpeech >= 70
+		// A word can start just before the 700 ms deadline. Let the
+		// current run qualify before closing. A click delays the end by
+		// at most six frames without refreshing lastSpeech.
+		speechEnded := !speech && !g.waitingForCommand && g.frames >= g.minEnd && g.frames-g.lastSpeech >= 70
 		if speechEnded {
 			g.active = false
 			g.started = false
