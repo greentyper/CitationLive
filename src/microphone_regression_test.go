@@ -522,3 +522,127 @@ func TestMicrophoneDuplicateHardwareWakeDoesNotInterruptSetup(t *testing.T) {
 		}
 	}
 }
+
+func TestMicrophoneStopWordsInsideRequests(t *testing.T) {
+	for _, phrase := range []string{
+		"Скажи слово стоп", "Сколько денег хватит на неделю?",
+		"Включи песню Тишина", "Что значит пауза в музыке?", "Не выключи музыку случайно",
+		"Повтори фразу не надо", "Переведи на английский слово отбой",
+	} {
+		if isStopCommand(phrase) || conversationDone(phrase) {
+			t.Errorf("discarded actual request %q", phrase)
+		}
+	}
+	for _, phrase := range []string{"Эй, Google, замолчи, пожалуйста", "Ну хватит", "Всё, стоп!", "Hey Google, stop talking", "Стоп музыку", "Окей Гугл, хватит"} {
+		if !isStopCommand(phrase) && !conversationDone(phrase) {
+			t.Errorf("missed stop %q", phrase)
+		}
+	}
+}
+
+func TestMicrophonePolitePauseIsNotAssistantStop(t *testing.T) {
+	for _, phrase := range []string{"Окей, Гугл, пауза, пожалуйста", "Please pause the music", "stop the music please", "поставь на паузу"} {
+		if !isMediaPauseCommand(phrase) {
+			t.Errorf("not a media pause: %q", phrase)
+		}
+	}
+	if isMediaPauseCommand("stop talking") || isMediaPauseCommand("замолчи") {
+		t.Fatal("assistant stop would pause Spotify")
+	}
+}
+
+func TestMicrophoneEmptyTurnKeepsDelayedCommand(t *testing.T) {
+	g := newNativeActivityGate()
+	g.allowStart = false
+	var p followUpPrefix
+	for i := 0; i < 250; i++ {
+		level := 0
+		if i >= 145 && i < 174 {
+			level = 16
+		}
+		frame := voiceFixture(level)
+		if g.observe(frame, "awaiting-transcript").start {
+			t.Fatal("sent new input before empty response")
+		}
+		p.pushBounded(frame, int64(i+1)*10000, 0, 200)
+	}
+	g.allowStart = true
+	frames := p.take(2510000, 0)
+	if len(frames) != 200 || !g.resumeAfterEmptyTurn(frames) {
+		t.Fatal("lost speech while waiting for empty response")
+	}
+	if !bytes.Equal(frames[95], voiceFixture(16)) || len(p.frames) != 0 {
+		t.Fatal("lost or duplicated onset")
+	}
+	if !g.observe(voiceFixture(0), "listening").audio {
+		t.Fatal("recovered turn was not open for live capture")
+	}
+}
+
+func TestMicrophoneEmptyTurnDoesNotForceNoiseOrDisarmedInput(t *testing.T) {
+	g := newNativeActivityGate()
+	var frames [][]byte
+	for i := 0; i < 200; i++ {
+		frame := noiseFixture(30)
+		if i%20 < 4 {
+			frame = keyboardTransientFixture(50)
+		}
+		frames = append(frames, frame)
+	}
+	if g.resumeAfterEmptyTurn(frames) {
+		t.Fatal("noise triggered replay")
+	}
+	g.allowStart = false
+	for i := range frames {
+		frames[i] = voiceFixture(50)
+	}
+	if g.resumeAfterEmptyTurn(frames) {
+		t.Fatal("replayed speech after disarm")
+	}
+}
+
+func TestMicrophoneLocalControlsWaitForCompletePhrase(t *testing.T) {
+	for _, parts := range [][2]string{{"Останови", " таймер"}, {"Включи песню", " Тишина"}, {"Следующий", " вопрос"}, {"Спасибо", " за помощь, сколько времени?"}} {
+		for _, active := range []bool{false, true} {
+			if localControlReady(M{"inputTranscription": M{"text": parts[0]}}, active) {
+				t.Fatalf("premature local command %q", parts[0])
+			}
+		}
+		full := parts[0] + parts[1]
+		if quickMediaAction(full) != "" || isStopCommand(full) || conversationDone(full) {
+			t.Fatalf("lost full request %q", full)
+		}
+	}
+	for _, event := range []M{{"inputTranscription": M{"finished": true}}, {"turnComplete": true}, {"modelTurn": M{}}} {
+		if !localControlReady(event, false) || localControlReady(event, true) {
+			t.Fatalf("wrong control boundary: %v", event)
+		}
+	}
+}
+
+func TestMicrophoneUnconfirmedToolCannotBlockRetry(t *testing.T) {
+	if waitForToolReply(false, false, false, true) {
+		t.Fatal("unconfirmed tool swallowed an empty turn")
+	}
+	if !waitForToolReply(false, false, true, true) || !waitForToolReply(true, false, true, false) {
+		t.Fatal("lost an authorized tool response")
+	}
+	if waitForToolReply(true, true, true, false) {
+		t.Fatal("Spotify announcement cannot complete")
+	}
+}
+
+func TestMicrophoneEchoRevokesPartialTranscript(t *testing.T) {
+	var guard wakeRequestGuard
+	if !guard.acceptTranscript("Включаю") || !isLikelyAssistantEcho("Включаю музыку", "Включаю музыку в Spotify") {
+		t.Fatal("fixture no longer simulates streamed echo")
+	}
+	guard.rejectEcho()
+	if guard.allowResponse() || guard.queueAudio(voiceFixture(30)) != nil {
+		t.Fatal("echo allowed playback")
+	}
+	guard.rejectEcho()
+	if !guard.acceptTranscript("Какая погода завтра?") || len(guard.takeAudio()) != 0 {
+		t.Fatal("stale echo playback reached the real request")
+	}
+}

@@ -50,7 +50,10 @@ func quickMediaAction(text string) string {
 		return "next"
 	case "назад", "предыдущий", "предыдущая", "предыдущий трек", "предыдущая песня", "верни трек", "верни песню", "previous", "previous track", "previous song", "go back":
 		return "previous"
-	case "пауза", "pause", "stop", "стоп", "останови", "останови музыку", "остановить", "остановить музыку", "поставь на паузу", "на паузу", "паузу", "стопни":
+	case "стоп музыка", "стоп музыку", "выключи музыку", "выключить музыку",
+		"pause music", "pause the music", "pause playback", "pause spotify",
+		"stop music", "stop the music", "stop playback", "stop spotify",
+		"пауза", "pause", "stop", "стоп", "останови", "останови музыку", "остановить", "остановить музыку", "поставь на паузу", "на паузу", "паузу", "стопни":
 		return "pause"
 	case "продолжи", "продолжай", "продолжи музыку", "продолжить музыку", "продолжить", "возобнови музыку", "возобнови", "возобновить", "возобновить музыку", "возобнови трек", "возобновить трек", "возобнови песню", "возобновить песню",
 		"resume", "resume music", "resume playback", "unpause",
@@ -73,31 +76,14 @@ func standalonePlayCommand(text string) bool {
 	return ok && (phrase == "play" || phrase == "плей" || phrase == "плэй")
 }
 func conversationDonePhrase(phrase string) bool {
+	phrase = strings.TrimPrefix(phrase, "ну ")
 	switch phrase {
 	case "спасибо", "спасибо хватит", "спасибо не надо", "не надо", "мне не надо", "не нужно", "мне не нужно", "не надо спасибо", "не нужно спасибо", "отбой", "больше ничего", "ничего больше", "ничего не надо", "все спасибо", "всё спасибо", "отбой спасибо", "ладно хватит", "не стоит", "ничего",
-		"thanks", "thank you", "that's all", "that is all", "nothing else", "no more help", "no thanks", "no thank you", "no need", "nevermind", "never mind",
+		"thanks", "thank you", "that s all", "that is all", "nothing else", "no more help", "no thanks", "no thank you", "no need", "nevermind", "never mind",
 		"camolci", "camolchi", "zamolchi", "hvatit", "spasibo", "vse spasibo", "vse":
 		return true
 	}
-	for _, suffix := range []string{
-		"не надо", "мне не надо", "не нужно", "мне не нужно", "ничего не надо",
-		"спасибо не надо", "не надо спасибо", "не нужно спасибо", "ладно хватит", "спасибо хватит",
-		"отбой", "больше ничего", "ничего больше", "no thanks", "no thank you", "never mind", "nevermind",
-	} {
-		if strings.HasSuffix(phrase, " "+suffix) || (len(phrase) > len(suffix) && strings.HasSuffix(phrase, suffix) && !isAlphaNumericLastRune(phrase[:len(phrase)-len(suffix)])) {
-			return true
-		}
-	}
 	return false
-}
-
-func isAlphaNumericLastRune(s string) bool {
-	if s == "" {
-		return false
-	}
-	runes := []rune(s)
-	last := runes[len(runes)-1]
-	return (last >= 'a' && last <= 'z') || (last >= 'а' && last <= 'я') || (last >= '0' && last <= '9')
 }
 
 func conversationDone(text string) bool {
@@ -114,4 +100,15 @@ func conversationDone(text string) bool {
 		}
 	}
 	return false
+}
+
+// Transcription is incremental. "Останови" can still become "останови
+// таймер", and "включи песню" can still acquire a title. If the provider
+// omits a finished flag, wait for the first model response after speech.
+func localControlReady(content M, inputActive bool) bool {
+	if inputActive || content["interrupted"] == true {
+		return false
+	}
+	transcript, _ := content["inputTranscription"].(M)
+	return transcript["finished"] == true || content["modelTurn"] != nil || content["turnComplete"] == true
 }

@@ -148,6 +148,10 @@ type followUpPrefix struct {
 }
 
 func (p *followUpPrefix) push(frame []byte, timestamp, guardUntil int64) {
+	p.pushBounded(frame, timestamp, guardUntil, 20)
+}
+
+func (p *followUpPrefix) pushBounded(frame []byte, timestamp, guardUntil int64, limit int) {
 	if timestamp <= 0 || timestamp < guardUntil {
 		*p = followUpPrefix{}
 		return
@@ -157,8 +161,8 @@ func (p *followUpPrefix) push(frame []byte, timestamp, guardUntil int64) {
 	}
 	p.lastUs, p.guardUs = timestamp, guardUntil
 	p.frames = append(p.frames, frame)
-	if len(p.frames) > 20 {
-		p.frames = p.frames[len(p.frames)-20:]
+	if len(p.frames) > limit {
+		p.frames = p.frames[len(p.frames)-limit:]
 	}
 }
 
@@ -170,6 +174,21 @@ func (p *followUpPrefix) take(timestamp, guardUntil int64) [][]byte {
 		return nil
 	}
 	return frames
+}
+
+// A wake-only turn can finish in the cloud after the user has already
+// started speaking. Run the normal onset detector on the saved interval.
+// The caller submits the prefix once, only if the gate opens.
+func (g *nativeActivityGate) resumeAfterEmptyTurn(frames [][]byte) bool {
+	if !g.allowStart || g.active {
+		return false
+	}
+	for _, frame := range frames {
+		if g.observe(frame, "listening").start {
+			return true
+		}
+	}
+	return false
 }
 
 // Carry a partially voiced onset across the arm boundary as well as a

@@ -368,3 +368,8 @@ func (g *wakeRequestGuard) takeAudio() []byte {
 }
 
 func (g *wakeRequestGuard) reset() { *g = wakeRequestGuard{} }
+
+func (g *wakeRequestGuard) rejectEcho() {
+	g.meaningful = false
+	g.pending = nil
+}

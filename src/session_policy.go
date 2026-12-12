@@ -111,3 +111,9 @@ func shouldCloseAfterNoise(lastMeaningful time.Time, now time.Time, grace time.D
 	}
 	return !now.Before(lastMeaningful.Add(grace))
 }
+
+// Queued calls without a user transcript must not consume turnComplete.
+// Otherwise a wake-only turn can keep the microphone disarmed until timeout.
+func waitForToolReply(awaiting, musicSelected, authorized, queued bool) bool {
+	return (awaiting && !musicSelected) || (queued && authorized)
+}

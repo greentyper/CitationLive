@@ -990,6 +990,7 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wake mi
 		}()
 	}
 	var nativeAwaitingResult atomic.Bool
+	var retryEmptyInput atomic.Bool
 	var postWakeSpeech atomic.Bool
 	var isInitialWake atomic.Bool
 	isInitialWake.Store(true)
@@ -1091,24 +1092,17 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wake mi
 					timer.Reset(5 * time.Second)
 					continue
 				}
-				// Backstop for sessions that produced a real request and then
-				// went quiet: do not let a stale follow-up/tool state keep the
-				// socket open indefinitely.
+				// A follow-up may end long after the previous transcript. Give
+				// this endpoint one bounded grace period before checking idle.
+				if nativeAwaitingResult.Load() && awaitingTicks == 0 {
+					awaitingTicks++
+					timer.Reset(3 * time.Second)
+					continue
+				}
 				if last := lastMeaningfulAt.Load(); last != 0 && time.Since(time.Unix(0, last)) >= 12*time.Second {
 					log.Println("No meaningful input for 12s; closing session")
 					cancel()
 					return
-				}
-				// Wait for a late transcript after a speech endpoint, but noise-only
-				// endpoints (no real speech) get at most one short grace period.
-				maxTicks := 1
-				if meaningfulInput.Load() {
-					maxTicks = 3
-				}
-				if nativeAwaitingResult.Load() && awaitingTicks < maxTicks {
-					awaitingTicks++
-					timer.Reset(3 * time.Second)
-					continue
 				}
 				log.Println("Voice idle timeout reached; closing session")
 				cancel()
@@ -1144,6 +1138,7 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wake mi
 		sendActivityEnd := func() bool {
 			nativeInputActive.Store(false)
 			nativeAllowStart.Store(false)
+			retryEmptyInput.Store(false)
 			nativeAwaitingResult.Store(true)
 			if err := s.send(M{"realtimeInput": M{"activityEnd": M{}}}); err != nil {
 				cancel()
@@ -1201,7 +1196,8 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wake mi
 		}
 		wakeBoundaryPassed := false
 		preRollStarted := false
-		var followPrefix followUpPrefix
+		var followPrefix, pendingSpeech followUpPrefix
+		recoveredCommands := 0
 		followUpEchoRecoveries := 0
 		for {
 			frame, timestamp, err := mic.read()
@@ -1268,6 +1264,7 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wake mi
 				if gap {
 					activityPreRoll = nil
 					followPrefix = followUpPrefix{}
+					pendingSpeech = followUpPrefix{}
 				}
 				if !wakeBoundaryPassed && (wakeBoundaryUs == 0 || timestamp >= wakeBoundaryUs) {
 					wakeBoundaryPassed = true
@@ -1298,7 +1295,8 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wake mi
 				if phase == "listening" && inEchoGuard {
 					activityPhase = "playback-tail"
 				}
-				if phase == "listening" && nativeAwaitingResult.Load() {
+				awaiting := nativeAwaitingResult.Load()
+				if phase == "listening" && awaiting {
 					activityPhase = "awaiting-transcript"
 				}
 				// The gate owns waitingForCommand. Re-arming it here reset the
@@ -1307,10 +1305,26 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wake mi
 				// explicit follow-up question.
 				activityGate.allowStart = nativeAllowStart.Load()
 				activityGate.followup = followUpUntil.Load() > time.Now().UnixNano()
+				// Hold at most two seconds locally while a possible bare
+				// hotword awaits classification. Never carry it into a reply.
+				switch {
+				case !listening || cueOverlap || meaningfulInput.Load() || awaitingToolResponse.Load():
+					pendingSpeech = followUpPrefix{}
+				case awaiting:
+					pendingSpeech.pushBounded(filtered, timestamp, guardUntil, 200)
+				case len(pendingSpeech.frames) > 0 && retryEmptyInput.Swap(false) && activityGate.allowStart:
+					activityPreRoll = pendingSpeech.take(timestamp, guardUntil)
+					if activityGate.resumeAfterEmptyTurn(activityPreRoll) {
+						preRollStarted = true
+						recoveredCommands++
+					}
+				default:
+					pendingSpeech = followUpPrefix{}
+				}
 				// Buffer only after the actual playback guard, while the
 				// follow-up timer is waiting to arm the listening phase.
 				switch {
-				case !activityGate.followup || inEchoGuard || cueOverlap || nativeAwaitingResult.Load() || activityGate.active:
+				case !activityGate.followup || inEchoGuard || cueOverlap || awaiting || activityGate.active:
 					followPrefix = followUpPrefix{}
 				case !activityGate.allowStart:
 					followPrefix.push(filtered, timestamp, guardUntil)
@@ -1474,6 +1488,7 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wake mi
 				c.stats["post_wake_speech_evidence"] = postWakeSpeech.Load()
 				c.stats["uploaded_speech_frames"] = uploadedSpeechFrames
 				c.stats["dropped_noise_frames"] = droppedNoiseFrames
+				c.stats["empty_turn_recoveries"] = recoveredCommands
 				c.stats["followup_echo_recoveries"] = followUpEchoRecoveries
 				if activityGate != nil {
 					c.stats["gate_threshold"] = math.Round(activityGate.threshold*100) / 100
@@ -1749,12 +1764,19 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wake mi
 			}
 			if transcript, ok := content["inputTranscription"].(map[string]any); ok {
 				commands.input()
-				if text, _ := transcript["text"].(string); strings.TrimSpace(text) != "" {
-					inputText += text
+				text, _ := transcript["text"].(string)
+				inputText += text
+				recognitionText.WriteString(text)
+				if strings.TrimSpace(text) != "" {
 					echoTranscript := isLikelyAssistantEcho(inputText, lastAssistantOutput)
 					log.Printf("Gemini input transcript: %q", inputText)
 					if echoTranscript {
 						log.Printf("Ignoring assistant echo transcript: %q", inputText)
+						// A partial transcript may have looked like a new request
+						// before enough words arrived to identify the echo.
+						requestGuard.rejectEcho()
+						meaningfulInput.Store(false)
+						pendingToolCalls = nil
 					}
 					// Native capture/VAD evidence is diagnostic only. A quiet or
 					// immediate command must not lose its valid input transcript.
@@ -1768,93 +1790,6 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wake mi
 						if !nativeInputActive.Load() && !responding {
 							c.setPhase("thinking")
 						}
-					}
-					recognitionText.WriteString(text)
-					if !echoTranscript && conversationDone(inputText) {
-						rememberReply("[Пользователь завершил разговор.]")
-						s.stopPlayer()
-						_ = ducking.Restore()
-						cancel()
-						return
-					}
-					action := ""
-					if !echoTranscript && (meaningfulInput.Load() || requestGuard.allowResponse()) {
-						action = quickMediaAction(inputText)
-						if action == "play" && standalonePlayCommand(inputText) &&
-							(!usingNativeCaptureService() || nativeInputActive.Load()) {
-							// The next transcription fragment may be a track title.
-							action = ""
-						}
-					}
-					if !echoTranscript && (meaningfulInput.Load() || requestGuard.allowResponse()) && isStopCommand(inputText) {
-						if isMediaPauseCommand(inputText) {
-							action = "pause"
-						} else {
-							// "Замолчи" stops the assistant, not the music.
-							rememberReply("[Пользователь попросил замолчать.]")
-							s.stopPlayer()
-							_ = ducking.Restore()
-							cancel()
-							return
-						}
-					}
-					if action != "" && commands.allowAction(time.Now(), "media_control") {
-						recognitionAction = "media:" + action
-						log.Println("Quick voice media action:", action)
-						s.stopPlayer()
-						if action == "play" {
-							closeInput()
-							c.setPhase("announcing_music")
-							finalReplyDeadline.Store(0)
-							selection := toolContext(ctx, "play_music", M{"music_type": "playlist", "playlist_mode": "mood"})
-							if selection["ok"] != true {
-								log.Println("Spotify selection failed:", selection["error"])
-								return
-							}
-							release, err := ducking.holdSpotifyStartupSilence()
-							if err != nil {
-								log.Println("Spotify startup mute failed:", clean(err))
-								return
-							}
-							releaseMusicSilence = release
-							musicSelection = selection
-							musicLaunch = make(chan M, 1)
-							go func(launched chan<- M) {
-								playCtx, cancelPlay := context.WithTimeout(ctx, 27*time.Second)
-								defer cancelPlay()
-								launched <- directSpotify.playContext(playCtx, selection)
-							}(musicLaunch)
-							s.speakSpotifyAnnouncement(selection)
-							if ctx.Err() != nil {
-								return
-							}
-							result, active := waitMusicLaunch(ctx, &musicLaunch)
-							if !active {
-								return
-							}
-							musicSelection = nil
-							musicStarted = result["ok"] == true
-							log.Println("Spotify launch result", result["status"], result["ok"], result["error"])
-							return
-						}
-						// Use the same native media action as the model's tools,
-						// including Spotify fallback, for either input language.
-						result := toolContext(ctx, "media_control", M{"action": action})
-						if result["ok"] != true {
-							log.Println("Voice media control failed:", result["error"])
-						}
-						if action == "pause" || action == "stop" {
-							mediaStopped = true
-							_ = ducking.OnExplicitPause()
-						} else if action == "resume" {
-							mediaStopped = false
-						}
-						if result["ok"] == true {
-							rememberReply("[Выполнено управление музыкой: " + action + ".]")
-						}
-						_ = ducking.Restore()
-						cancel()
-						return
 					}
 					if cfg.TestTrace {
 						c.mu.Lock()
@@ -1872,7 +1807,93 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wake mi
 					c.mu.Unlock()
 				}
 			}
+			if !responding && !replyAudioSinceInput && !awaitingToolResponse.Load() && musicSelection == nil &&
+				len(pendingToolCalls) == 0 && data["toolCall"] == nil && inputText != "" &&
+				localControlReady(content, nativeInputActive.Load()) &&
+				!isLikelyAssistantEcho(inputText, lastAssistantOutput) {
+				if conversationDone(inputText) {
+					rememberReply("[Пользователь завершил разговор.]")
+					s.stopPlayer()
+					_ = ducking.Restore()
+					cancel()
+					return
+				}
+				action := ""
+				if allowTurnResponse() {
+					action = quickMediaAction(inputText)
+				}
+				if action == "" && allowTurnResponse() && isStopCommand(inputText) {
+					rememberReply("[Пользователь попросил замолчать.]")
+					s.stopPlayer()
+					_ = ducking.Restore()
+					cancel()
+					return
+				}
+				if action != "" && commands.allowAction(time.Now(), "media_control") {
+					recognitionAction = "media:" + action
+					log.Println("Quick voice media action:", action)
+					s.stopPlayer()
+					if action == "play" {
+						closeInput()
+						c.setPhase("announcing_music")
+						finalReplyDeadline.Store(0)
+						selection := toolContext(ctx, "play_music", M{"music_type": "playlist", "playlist_mode": "mood"})
+						if selection["ok"] != true {
+							log.Println("Spotify selection failed:", selection["error"])
+							return
+						}
+						release, err := ducking.holdSpotifyStartupSilence()
+						if err != nil {
+							log.Println("Spotify startup mute failed:", clean(err))
+							return
+						}
+						releaseMusicSilence = release
+						musicSelection = selection
+						musicLaunch = make(chan M, 1)
+						go func(launched chan<- M) {
+							playCtx, cancelPlay := context.WithTimeout(ctx, 27*time.Second)
+							defer cancelPlay()
+							launched <- directSpotify.playContext(playCtx, selection)
+						}(musicLaunch)
+						s.speakSpotifyAnnouncement(selection)
+						if ctx.Err() != nil {
+							return
+						}
+						result, active := waitMusicLaunch(ctx, &musicLaunch)
+						if !active {
+							return
+						}
+						musicSelection = nil
+						musicStarted = result["ok"] == true
+						log.Println("Spotify launch result", result["status"], result["ok"], result["error"])
+						return
+					}
+					// Use the same native media action as the model's tools,
+					// including Spotify fallback, for either input language.
+					result := toolContext(ctx, "media_control", M{"action": action})
+					if result["ok"] != true {
+						log.Println("Voice media control failed:", result["error"])
+					}
+					if action == "pause" || action == "stop" {
+						mediaStopped = true
+						_ = ducking.OnExplicitPause()
+					} else if action == "resume" {
+						mediaStopped = false
+					}
+					if result["ok"] == true {
+						rememberReply("[Выполнено управление музыкой: " + action + ".]")
+					}
+					_ = ducking.Restore()
+					cancel()
+					return
+				}
+			}
 			if content["interrupted"] == true {
+				// Pending audio belongs to the interrupted response. A late
+				// input transcript must not release it into the next reply.
+				requestGuard.pending = nil
+				pendingToolCalls = nil
+				delete(content, "modelTurn")
 				responding = false
 				log.Println("Gemini interrupted")
 				s.stopPlayer()
@@ -1926,7 +1947,8 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wake mi
 				// A tool boundary is not a completed spoken answer. Keep both
 				// the microphone and LEDs in the model-owned state until the
 				// final response arrives.
-				if (awaitingToolResponse.Load() && musicSelection == nil) || data["toolCall"] != nil || len(pendingToolCalls) > 0 {
+				if waitForToolReply(awaitingToolResponse.Load(), musicSelection != nil, allowTurnResponse(),
+					data["toolCall"] != nil || len(pendingToolCalls) > 0) {
 					content["turnComplete"] = false
 				}
 			}
@@ -1970,7 +1992,7 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wake mi
 				// gate. A bare wake transcript is still waiting for a command.
 				if musicSelection == nil && !replyAudioSinceInput && !endAfterTurn {
 					accepted := allowTurnResponse()
-					inputEnded := nativeAwaitingResult.Swap(false)
+					inputEnded := nativeAwaitingResult.Load()
 					requestGuard.reset()
 					pendingToolCalls = nil
 					postWakeSpeech.Store(false)
@@ -1987,8 +2009,13 @@ func (c *controller) startAfterNativeWake(nativeStopped <-chan struct{}, wake mi
 					if !s.inputClosed.Load() && !nativeInputActive.Load() {
 						c.setPhase("listening")
 						if inputEnded {
-							nativeAllowStart.Store(canRetryVoiceInput(isInitialWake.Load(), followUpUntil.Load(), time.Now()))
+							retry := canRetryVoiceInput(isInitialWake.Load(), followUpUntil.Load(), time.Now())
+							retryEmptyInput.Store(retry && !accepted)
+							nativeAllowStart.Store(retry)
 						}
+					}
+					if inputEnded {
+						nativeAwaitingResult.Store(false)
 					}
 					continue
 				}
